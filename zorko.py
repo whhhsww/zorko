@@ -45,9 +45,12 @@ WIKIDATA = "https://www.wikidata.org/wiki/Special:EntityData/%s.json"
 # где есть одна Швейцария) сюда добавлять нельзя: по другим странам они молча вернут пусто.
 OVERPASS = [
     "https://overpass-api.de/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",   # соседние серверы overpass-api.de со своей очередью
+    "https://z.overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 ]
+BUSY_CODES = (429, 502, 503, 504)  # «очередь полна»: сервер жив, спросим его же через несколько секунд
 OVERPASS_NEXT = [0]        # зеркало, которое ответило в прошлый раз: с него и начинаем
 MAX_CELLS = 400            # больше квадратов за один поиск не делаем
 MAX_SIDE_KM = 150          # защита от поиска по целой области или стране
@@ -303,57 +306,105 @@ def make_cells(s, n, w, e, km):
 
 
 def overpass(filters, s, w, n, e, alive=lambda: True, attempts=None, timeout=120, server_timeout=180,
-             hedge=None):
-    """Один запрос к серверу карт. Если зеркало молчит дольше hedge секунд, параллельно
-    спрашиваем соседнее и берём тот ответ, который придёт первым: так одно зависшее
-    зеркало больше не держит весь поиск."""
+             hedge=None, only=None, wait=None, note=None):
+    """Один запрос к серверам карт.
+
+    Серверы бесплатные и часто перегружены. Поэтому:
+      * если зеркало молчит дольше hedge секунд, параллельно спрашиваем следующее
+        и берём ответ, который придёт первым;
+      * если зеркало ответило «очередь полна» (429/502/503/504), оно живое: через несколько
+        секунд спрашиваем его снова, а не списываем;
+      * зеркало, которое не отвечает совсем, в этом запросе больше не трогаем;
+      * всё вместе ждём не дольше wait секунд.
+    only — спросить только это зеркало (для «Проверить связь»)."""
     hedge = HEDGE_SECONDS if hedge is None else hedge
-    attempts = len(OVERPASS) if attempts is None else attempts
+    wait = (timeout + 30) if wait is None else wait
     parts = "".join("nwr%s(%.6f,%.6f,%.6f,%.6f);" % (f, s, w, n, e) for f in filters)
     query = "[out:json][timeout:%d];(" % server_timeout + parts + ");out center tags;"
     body = urllib.parse.urlencode({"data": query}).encode("utf-8")
-    tries = max(1, min(attempts, len(OVERPASS)))
+    if only is not None:
+        order = [only]
+    else:
+        count = len(OVERPASS) if attempts is None else max(1, min(attempts, len(OVERPASS)))
+        order = [(OVERPASS_NEXT[0] + k) % len(OVERPASS) for k in range(count)]
     answers = queue.Queue()
-    state = {"started": 0, "last_start": 0.0}
+    flying, dead, retry_at, busy_count = set(), set(), {}, {}
+    state = {"last_start": 0.0, "next": 0}
+    deadline = time.time() + wait
+    last = None
 
     def ask(index):
         try:
-            answers.put(("ok", index, http_get(OVERPASS[index], data=body, timeout=timeout)))
+            answers.put(("ok", index, http_get(OVERPASS[index], data=body,
+                                               timeout=max(5, min(timeout, deadline - time.time())))))
         except Exception as err:
             answers.put(("err", index, err))
 
-    def start_next():
-        index = (OVERPASS_NEXT[0] + state["started"]) % len(OVERPASS)
-        state["started"] += 1
+    def launch(index):
+        flying.add(index)
+        retry_at.pop(index, None)
         state["last_start"] = time.time()
         threading.Thread(target=ask, args=(index,), daemon=True).start()
 
-    start_next()
-    failed, last = 0, None
-    while failed < tries:
+    def fresh():
+        """Следующее зеркало, которое ещё не спрашивали в этом запросе."""
+        while state["next"] < len(order):
+            index = order[state["next"]]
+            state["next"] += 1
+            if index not in dead and index not in flying:
+                return index
+        return None
+
+    launch(fresh())
+    while True:
         if not alive():
             raise RuntimeError("stopped")
+        now = time.time()
+        if now > deadline:
+            raise RuntimeError("сервер карт не ответил: %s" % (last or "очередь не дошла"))
+        for index, at in list(retry_at.items()):  # занятые зеркала спрашиваем снова
+            if now >= at and index not in flying:
+                launch(index)
+        if not flying and not retry_at:
+            index = fresh()
+            if index is None:
+                raise RuntimeError("сервер карт не ответил: %s" % last)
+            launch(index)
         try:
             kind, index, payload = answers.get(timeout=0.5)
         except queue.Empty:
-            if state["started"] < tries and time.time() - state["last_start"] > hedge:
-                start_next()
+            if time.time() - state["last_start"] > hedge:  # молчат долго: зовём ещё одно зеркало
+                index = fresh()
+                if index is not None:
+                    launch(index)
+                else:
+                    state["last_start"] = time.time()
             continue
+        flying.discard(index)
         if kind == "ok":
             try:
                 elements = json.loads(payload.decode("utf-8")).get("elements", [])
-                OVERPASS_NEXT[0] = index  # это зеркало работает, с него и начнём в следующий раз
-                return elements
             except ValueError as err:
-                last, failed = err, failed + 1
+                last = err
+                dead.add(index)
+                continue
+            OVERPASS_NEXT[0] = index  # это зеркало работает, с него и начнём в следующий раз
+            return elements
+        last = payload
+        code = getattr(payload, "code", None)
+        if code in BUSY_CODES:
+            busy_count[index] = busy_count.get(index, 0) + 1
+            retry_at[index] = time.time() + min(15, 3 + 2 * busy_count[index])
+            if note:
+                note("Серверы карт перегружены, стою в очереди: прошло %d с" % (time.time() - deadline + wait))
+            index = fresh()  # пока ждём, спросим и следующее зеркало
+            if index is not None:
+                launch(index)
         else:
-            last, failed = payload, failed + 1
-            if state["started"] < tries:
-                start_next()
-    raise RuntimeError("сервер карт не ответил: %s" % last)
+            dead.add(index)  # не отвечает совсем или ответил ошибкой — в этом запросе не трогаем
 
 
-def ask_map(filters, box, alive, report, timeout, hedge, max_wait):
+def ask_map(filters, box, alive, report, timeout, hedge, max_wait, note=None):
     """Серверы карт бесплатные и часто перегружены. Ждём очередь с нарастающей паузой
     и говорим человеку, что происходит, вместо того чтобы молча стоять."""
     started = time.time()
@@ -362,8 +413,9 @@ def ask_map(filters, box, alive, report, timeout, hedge, max_wait):
     while alive():
         attempt += 1
         try:
-            return overpass(filters, box[0], box[1], box[2], box[3], alive=alive,
-                            timeout=timeout, hedge=hedge)
+            return overpass(filters, box[0], box[1], box[2], box[3], alive=alive, timeout=timeout,
+                            hedge=hedge, note=note,
+                            wait=max(20, min(timeout + 30, started + max_wait - time.time())))
         except RuntimeError as err:
             last = err
             if "stopped" in str(err) or not alive() or time.time() + 4 > started + max_wait:
@@ -405,7 +457,7 @@ def ping_servers(token=None):
         start = time.time()
         try:
             overpass(['["amenity"="cafe"]'], 49.838, 24.028, 49.842, 24.034,
-                     attempts=1, timeout=15, server_timeout=15)
+                     only=index, timeout=25, server_timeout=20, wait=40)
             lines.append("%s: отвечает (%.0f с)" % (host, time.time() - start))
             ok = True
         except Exception:
@@ -1144,7 +1196,10 @@ def run_scan(token, cities, cat_keys, cell_km=0):
                     "Серверы карт заняты, жду очередь: попытка %d, прошло %d с, следующая через %d с. "
                     "Можно остановить." % (attempt, waited, nxt))),
                 timeout=120 if depth == 0 else 90, hedge=None if depth == 0 else 8,
-                max_wait=25 if (depth == 0 or found == 0) else 120)
+                # Весь город одним запросом — самый лёгкий для серверов путь: ждём очередь подольше,
+                # прежде чем делить город на части (части — это больше запросов к тем же серверам).
+                max_wait=150 if depth == 0 else 120,
+                note=lambda text: setj(token, msg="%s: %s. Можно остановить." % (name, text)))
             if not elements and depth == 0 and len(OVERPASS) > 1:
                 # пусто на целый город подозрительно: спрашиваем другое зеркало
                 OVERPASS_NEXT[0] = (OVERPASS_NEXT[0] + 1) % len(OVERPASS)
@@ -1169,7 +1224,7 @@ def run_scan(token, cities, cat_keys, cell_km=0):
             else:
                 failed += 1
             in_row += 1
-            if (found == 0 and (in_row >= 3 or time.time() - begun > 180)) or failed >= 8:
+            if (found == 0 and (in_row >= 3 or time.time() - begun > 420)) or failed >= 8:
                 raise RuntimeError(NO_MAP)
         i += 1
         setj(token, done=i)

@@ -377,7 +377,9 @@ const CITY_UA = {'киев':'Київ','львов':'Львів','харьков
 const STATUSES = [['new','Новый'],['written','Написал'],['replied','Ответил'],['refused','Отказ']];
 const SOCIAL_HOSTS = ['instagram.com','facebook.com','fb.com','fb.me','t.me','telegram.me','vk.com','tiktok.com','linktr.ee',
   'taplink.cc','youtube.com','wa.me','ok.ru','pinterest.com','x.com','twitter.com','linkedin.com'];
-const MIRRORS = ['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter'];
+const MIRRORS = ['https://overpass-api.de/api/interpreter','https://lz4.overpass-api.de/api/interpreter','https://z.overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter'];
+const BUSY = [429, 502, 503, 504];  // «очередь полна»: сервер жив, спросим его же через несколько секунд
 const NOMINATIM = 'https://nominatim.openstreetmap.org/search';
 const MAX_SPLITS = 3, PAGE_SIZE = 200, STORE = 'zorko-places', SETTINGS = 'zorko-settings';
 const NO_MAP = 'Серверы карт не отвечают. Они бесплатные и общие: бывают перегружены, а после большого поиска могут на время ограничить ваш адрес. Подождите 10–15 минут, выключите VPN и попробуйте снова.';
@@ -455,40 +457,64 @@ function timeoutSignal(ms) {
   if (AbortSignal.timeout) return AbortSignal.timeout(ms);
   const c = new AbortController(); setTimeout(() => c.abort(), ms); return c.signal;
 }
-// Спрашиваем зеркало карты; если оно молчит дольше hedge, параллельно спрашиваем соседнее
-// и берём ответ, который придёт первым. Одно зависшее зеркало больше не держит весь поиск.
-function overpass(filters, box, signal, timeout = 120000, hedge = 15000) {
+// Один запрос к серверам карт. Серверы бесплатные и часто перегружены, поэтому:
+// молчит дольше hedge — параллельно спрашиваем следующее зеркало и берём первый ответ;
+// ответило «очередь полна» — оно живое, через несколько секунд спрашиваем его снова;
+// не отвечает совсем — в этом запросе больше не трогаем; всё вместе ждём не дольше wait.
+function overpass(filters, box, signal, timeout = 120000, hedge = 15000, wait = 150000, note = null) {
   const q = '[out:json][timeout:180];(' + filters.map((f) => 'nwr' + f + '(' + box.map((v) => v.toFixed(6)).join(',') + ');').join('') + ');out center tags;';
-  const tries = MIRRORS.length;
+  const order = MIRRORS.map((_, k) => (mirror + k) % MIRRORS.length);
   return new Promise((resolve, reject) => {
-    let started = 0, failed = 0, done = false, timer = null;
-    const controllers = [];
+    const flying = new Map(), dead = new Set(), retryAt = new Map(), busyCount = new Map();
+    const begun = Date.now(), deadline = begun + wait;
+    let next = 0, lastStart = 0, last = null, done = false;
     const finish = (ok, value) => {
       if (done) return;
-      done = true; clearTimeout(timer);
-      for (const c of controllers) c.abort();
+      done = true; clearInterval(loop);
+      for (const c of flying.values()) c.abort();
       (ok ? resolve : reject)(value);
     };
-    const start = () => {
-      if (done || started >= tries) return;
-      const index = (mirror + started) % MIRRORS.length;
-      started++;
+    const fresh = () => {
+      while (next < order.length) { const i = order[next++]; if (!dead.has(i) && !flying.has(i)) return i; }
+      return null;
+    };
+    const launch = (index) => {
       const c = new AbortController();
-      controllers.push(c);
+      flying.set(index, c); retryAt.delete(index); lastStart = Date.now();
       fetch(MIRRORS[index], { method: 'POST', body: new URLSearchParams({ data: q }),
-                              signal: anySignal([signal, c.signal, timeoutSignal(timeout)]) })
-        .then((r) => { if (!r.ok) throw new Error('сервер карт ответил ошибкой ' + r.status); return r.json(); })
+                              signal: anySignal([signal, c.signal, timeoutSignal(Math.max(5000, Math.min(timeout, deadline - Date.now())))]) })
+        .then(async (r) => {
+          if (!r.ok) { const e = new Error('сервер карт ответил ошибкой ' + r.status); e.status = r.status; throw e; }
+          return r.json();
+        })
         .then((j) => { mirror = index; finish(true, j.elements || []); })
         .catch((err) => {
-          if (signal.aborted) return finish(false, err);
-          failed++;
-          if (failed >= tries) finish(false, new Error('сервер карт не ответил'));
-          else start();
+          flying.delete(index);
+          if (done || signal.aborted) return;
+          last = err;
+          if (BUSY.includes(err.status)) {
+            const n = (busyCount.get(index) || 0) + 1; busyCount.set(index, n);
+            retryAt.set(index, Date.now() + Math.min(15000, 3000 + 2000 * n));
+            if (note) note('Серверы карт перегружены, стою в очереди: прошло ' + Math.round((Date.now() - begun) / 1000) + ' с');
+            const i = fresh(); if (i !== null) launch(i);
+          } else dead.add(index);
         });
-      clearTimeout(timer);
-      timer = setTimeout(start, hedge);
     };
-    start();
+    const loop = setInterval(() => {
+      if (done) return;
+      const now = Date.now();
+      if (now > deadline) return finish(false, last || new Error('очередь не дошла'));
+      for (const [i, at] of retryAt) if (now >= at && !flying.has(i)) launch(i);
+      if (!flying.size && !retryAt.size) {
+        const i = fresh();
+        if (i === null) return finish(false, last || new Error('сервер карт не ответил'));
+        launch(i);
+      } else if (now - lastStart > hedge) {
+        const i = fresh();
+        if (i !== null) launch(i); else lastStart = now;
+      }
+    }, 500);
+    launch(fresh());
     signal.addEventListener('abort', () => finish(false, new Error('остановлено')), { once: true });
   });
 }
@@ -500,7 +526,8 @@ async function askMap(filters, box, signal, opts) {
   while (!signal.aborted) {
     attempt++;
     try {
-      return await overpass(filters, box, signal, opts.timeout, opts.hedge);
+      return await overpass(filters, box, signal, opts.timeout, opts.hedge,
+        Math.max(20000, Math.min(opts.timeout + 30000, deadline - Date.now())), opts.note);
     } catch (err) {
       last = err;
       if (signal.aborted || Date.now() + 4000 > deadline) break;
@@ -644,7 +671,10 @@ async function scan(cities, cats) {
       try {
         const elements = await askMap(filters, t.box, signal, {
           timeout: t.depth === 0 ? 120000 : 90000, hedge: t.depth === 0 ? 15000 : 8000,
-          maxWait: (t.depth === 0 || found === 0) ? 25000 : 120000,
+          // весь город одним запросом — самый лёгкий для серверов путь: ждём очередь подольше,
+          // прежде чем делить город на части
+          maxWait: t.depth === 0 ? 150000 : 120000,
+          note: (text) => setProgress(i, tasks.length, t.name + ': ' + text + '. Можно остановить.'),
           onWait: (attempt, waited, next) => setProgress(i, tasks.length,
             'Серверы карт заняты, жду очередь: попытка ' + attempt + ', прошло ' + waited + ' с, следующая через ' + next + ' с. Можно остановить.')
         });
@@ -661,7 +691,7 @@ async function scan(cities, cats) {
           setProgress(i, tasks.length, t.name + ': участок великоват, делю на части');
         } else failed++;
         inRow++;
-        if ((found === 0 && (inRow >= 3 || Date.now() - begun > 180000)) || failed >= 8) throw new Error(NO_MAP);
+        if ((found === 0 && (inRow >= 3 || Date.now() - begun > 420000)) || failed >= 8) throw new Error(NO_MAP);
       }
       await sleep(1000);
     }
