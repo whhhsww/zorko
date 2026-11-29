@@ -154,7 +154,7 @@ KIND_RU = {
     "video_games": "видеоигры", "party": "товары для праздника", "hobby": "товары для хобби",
     "art": "художественный салон", "craft": "товары для рукоделия",
 }
-STATUSES = [("new", "Новый"), ("written", "Написал"), ("replied", "Ответил"), ("refused", "Отказ")]
+STATUSES = [("new", "Новый"), ("base", "В базе"), ("written", "Написал"), ("replied", "Ответил"), ("refused", "Отказ")]
 SITE_STATES = {"none": "нет сайта", "social": "только соцсеть", "found": "сайт нашёлся", "site": "есть сайт"}
 SOCIAL_HOSTS = ("instagram.com", "facebook.com", "fb.com", "fb.me", "t.me", "telegram.me", "vk.com",
                 "tiktok.com", "linktr.ee", "taplink.cc", "youtube.com", "wa.me", "ok.ru", "pinterest.com",
@@ -642,6 +642,51 @@ def save_places(elements, city, cc):
                             dict(p, issues=json.dumps(p["issues"], ensure_ascii=False)))
     bump()
     return added
+
+
+def dedupe():
+    """Одно заведение — одна строка: совпал телефон или название в том же городе — это повтор.
+    Оставляем самую полную запись, остальные прячем. Те, с кем вы уже работали, не трогаем."""
+    with DB_LOCK, db() as con:
+        rows = con.execute("SELECT id, name, city, phone, address, score, status, note, hidden, chain "
+                           "FROM places").fetchall()
+        parent = {r["id"]: r["id"] for r in rows}
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        groups = {}
+        for r in rows:
+            key = normalize_name(r["name"])
+            if key:
+                groups.setdefault(("n", key, (r["city"] or "").lower()), []).append(r["id"])
+            digits = re.sub(r"\D", "", (r["phone"] or "").split(";")[0])[-9:]
+            if len(digits) == 9:
+                groups.setdefault(("p", digits), []).append(r["id"])
+        for key, ids in groups.items():
+            if key[0] == "p" and len(ids) > 3:
+                continue  # один номер у многих — это общий телефон ТЦ или сети, не повтор
+            if key[0] == "n" and len(ids) > 2:
+                continue  # 3+ одинаковых названия — сеть или общее слово («Продукти»): это разные места
+            for other in ids[1:]:
+                parent[find(other)] = find(ids[0])
+        sets = {}
+        for r in rows:
+            sets.setdefault(find(r["id"]), []).append(r)
+        hide = []
+        for members in sets.values():
+            if len(members) < 2:
+                continue
+            members.sort(key=lambda r: (r["status"] != "new" or bool(r["note"]), not r["hidden"],
+                                        bool(r["address"]), bool(r["phone"]), r["score"]), reverse=True)
+            for r in members[1:]:
+                if not r["hidden"] and r["status"] == "new" and not r["note"]:
+                    hide.append((r["id"],))
+        con.executemany("UPDATE places SET hidden=1, hidden_why='повтор' WHERE id=?", hide)
+    bump()
+    return len(hide)
 
 
 def mark_chains():
@@ -1254,6 +1299,7 @@ def run_scan(token, cities, cat_keys, cell_km=0):
         setj(token, done=i)
         pause(token, PAUSE_BETWEEN_CELLS)
     mark_chains()
+    added = max(0, added - dedupe())
     msg = "Готово. Новых заведений: %d" % added
     if failed:
         msg += ", не получилось участков: %d" % failed
@@ -2126,6 +2172,10 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 <section aria-label="Заведения" data-r>
 <div class="sec-h"><span class="mono">03 / 03</span><h2>Заведения</h2><span class="mono hint">нажмите на строку — соберётся текст</span></div>
 <div class="panel">
+  <div class="row" style="margin-bottom:12px" role="group" aria-label="Вкладки">
+    <button type="button" id="tab-new" class="main">Новые</button>
+    <button type="button" id="tab-base">База</button>
+  </div>
   <div class="row" style="margin-bottom:12px">
     <label>Сайт<select id="f-site">
       <option value="lead">Кому нужен сайт</option>
@@ -2225,7 +2275,7 @@ async function api(path, body) {
   if (!r.ok) throw new Error(j.error || ('Ошибка ' + r.status));
   return j;
 }
-let places = [], rev = -1, statuses = [], cats = [], ready = false, shown = PAGE_SIZE, toastTimer = 0;
+let tab = 'new', draftPlace = null, places = [], rev = -1, statuses = [], cats = [], ready = false, shown = PAGE_SIZE, toastTimer = 0;
 
 function toast(text) {
   const n = $('#toast'); n.textContent = text; n.classList.add('on');
@@ -2237,7 +2287,7 @@ function uiState() {
   return {
     cats: [...document.querySelectorAll('[data-cat]')].filter((c) => c.checked).map((c) => c.dataset.cat),
     city: $('#city').value, site: $('#f-site').value, sort: $('#f-sort').value,
-    contact: $('#f-contact').value, chain: $('#f-chain').checked
+    contact: $('#f-contact').value, chain: $('#f-chain').checked, tab
   };
 }
 function saveUi() { api('/api/settings', { ui: JSON.stringify(uiState()) }).catch(() => {}); }
@@ -2252,6 +2302,8 @@ function visible() {
     if (contact === 'phone' && !p.phone) return false;
     if (contact === 'any' && !(p.phone || p.email || p.socials || p.instagram)) return false;
     if (contact === 'insta' && !(p.instagram || /instagram/i.test(p.socials || ''))) return false;
+    if (!st && tab === 'new' && p.status !== 'new') return false;
+    if (!st && tab === 'base' && p.status === 'new') return false;
     if (st && p.status !== st) return false;
     if (city && p.city !== city) return false;
     if (site === 'lead' && !(p.site_state === 'none' || p.site_state === 'social')) return false;
@@ -2313,6 +2365,7 @@ function linksFor(p) {
     for (const key in NET) if (host.toLowerCase().includes(key)) add(NET[key][0], safeLink(p.site));
   }
   if (p.instagram) add('Instagram', 'https://instagram.com/' + p.instagram);
+  else add('Instagram', 'https://www.google.com/search?q=' + encodeURIComponent('site:instagram.com ' + p.name + ' ' + (p.city || '')));
   const d = digitsOf(p.phone);
   if (d.length >= 9) { add('Telegram', 'https://t.me/+' + d); add('Viber', 'viber://chat?number=%2B' + d); add('WhatsApp', 'https://wa.me/' + d); add('Позвонить', 'tel:+' + d); }
   if (p.email) add('Почта', 'mailto:' + p.email);
@@ -2356,7 +2409,7 @@ function render() {
     if (links) contacts.append(links);
     const q = encodeURIComponent(p.name + ' ' + (p.city || '') + ' ' + (p.address || ''));
     const row = el('tr', {
-      class: (p.hidden ? 'dim ' : '') + 'pick',
+      'data-id': p.id, class: (p.hidden ? 'dim ' : '') + 'pick',
       title: 'Нажмите на строку, чтобы собрать текст для этого заведения',
       onclick: (e) => { if (!e.target.closest('a, button, select, input, textarea')) openDraft(p); }
     },
@@ -2373,12 +2426,14 @@ function render() {
         el('button', { type: 'button', text: p.hidden ? 'Вернуть' : 'Скрыть', onclick: () => hide([p.id], !p.hidden) }))));
     body.append(row);
   }
+  updTabs();
   $('#count').textContent = 'Показано ' + Math.min(list.length, shown) + ' из ' + list.length;
   $('#more-btn').hidden = list.length <= shown;
 }
 let draftPick = 'short';
 async function openDraft(p) {
   try {
+    draftPlace = p;
     const j = await api('/api/draft?id=' + encodeURIComponent(p.id));
     const tabs = $('#draft-tabs');
     tabs.replaceChildren();
@@ -2414,7 +2469,7 @@ function buildCats(list, saved) {
   box.replaceChildren();
   for (const [key, title] of list) {
     const input = el('input', { type: 'checkbox', 'data-cat': key, onchange: saveUi });
-    if (saved ? saved.includes(key) : key === 'food') input.checked = true;
+    if (saved && saved.length ? saved.includes(key) : true) input.checked = true;
     box.append(el('label', { class: 'check' }, input, el('span', { text: title })));
   }
   box.append(el('label', { class: 'check' }, el('input', {
@@ -2435,6 +2490,7 @@ async function refresh() {
       $('#city').value = saved.city || '';
       $('#f-site').value = saved.site || 'lead'; $('#f-sort').value = saved.sort || 'score';
       $('#f-contact').value = saved.contact || ''; $('#f-chain').checked = saved.chain !== false;
+      tab = saved.tab === 'base' ? 'base' : 'new';
     }
   }
   const j = s.job, pct = j.total ? Math.round(100 * j.done / j.total) : 0;
@@ -2510,6 +2566,24 @@ $('#clear-btn').addEventListener('click', () => $('#clear-dlg').showModal());
 $('#clear-no').addEventListener('click', () => $('#clear-dlg').close());
 $('#clear-yes').addEventListener('click', () => act(async () => { await api('/api/clear', {}); $('#clear-dlg').close(); toast('База очищена'); }));
 $('#more-btn').addEventListener('click', () => { shown += PAGE_SIZE; render(); });
+// Перешли по любой ссылке заведения — оно уходит из «Новых» во вкладку «База».
+function toBase(p) {
+  if (!p || p.status !== 'new') return;
+  p.status = 'base'; save(p); updTabs();
+  setTimeout(render, 400);
+}
+$('#rows').addEventListener('click', (e) => {
+  const a = e.target.closest('a'), tr = e.target.closest('tr');
+  if (a && tr) toBase(places.find((x) => x.id === tr.dataset.id));
+});
+$('#draft-links').addEventListener('click', (e) => { if (e.target.closest('a')) toBase(draftPlace); });
+$('#draft-dlg').addEventListener('close', () => render());
+function updTabs() {
+  const n = places.filter((p) => !p.hidden && p.status === 'new').length, b = places.filter((p) => !p.hidden && p.status !== 'new').length;
+  $('#tab-new').textContent = 'Новые · ' + n; $('#tab-base').textContent = 'База · ' + b;
+  for (const [id, k] of [['#tab-new', 'new'], ['#tab-base', 'base']]) { $(id).classList.toggle('main', tab === k); $(id).setAttribute('aria-pressed', String(tab === k)); }
+}
+for (const [id, k] of [['#tab-new', 'new'], ['#tab-base', 'base']]) $(id).addEventListener('click', () => { tab = k; shown = PAGE_SIZE; updTabs(); render(); saveUi(); });
 for (const id of ['#f-site', '#f-status', '#f-chain', '#f-city', '#f-sort', '#f-contact', '#f-hidden']) {
   $(id).addEventListener('change', () => { shown = PAGE_SIZE; render(); saveUi(); });
 }
@@ -2710,6 +2784,7 @@ tick();
 
 def main():
     init_db()
+    dedupe()
     try:
         server = ThreadingHTTPServer((HOST, PORT), Handler)
     except OSError:
