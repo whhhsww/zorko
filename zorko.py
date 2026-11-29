@@ -51,9 +51,12 @@ OVERPASS = [
 OVERPASS_NEXT = [0]        # зеркало, которое ответило в прошлый раз: с него и начинаем
 MAX_CELLS = 400            # больше квадратов за один поиск не делаем
 MAX_SIDE_KM = 150          # защита от поиска по целой области или стране
-MAX_CITIES = 5             # городов за один поиск
+MAX_CITIES = 20            # городов за один поиск
 MAX_SPLITS = 3             # на сколько уровней можно делить город, если запрос не прошёл
-WORKERS = max(1, min(24, int(os.environ.get("ZORKO_WORKERS", "12"))))  # сколько сайтов проверяем разом
+# Проверка сайтов почти всё время ждёт ответа сети, а не считает, поэтому потоков может быть много.
+WORKERS = max(1, min(64, int(os.environ.get("ZORKO_WORKERS", "32"))))  # сколько сайтов проверяем разом
+PAGE_TIMEOUT = 7           # секунд ждём страницу проверяемого сайта
+GUESS_TIMEOUT = 4          # секунд ждём подобранный домен: живые сайты отвечают быстрее
 INSTAGRAM_PAUSE = 1.3      # секунд между обращениями к Instagram, чтобы он нас не закрыл
 INSTAGRAM_LIMIT = 300      # для скольких заведений за раз ищем аккаунт в Instagram
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -98,6 +101,10 @@ CATEGORIES = [
         '["craft"]', '["amenity"="veterinary_pharmacy"]']),
     ("office", "Офисы и агентства", [
         '["office"~"^(estate_agent|lawyer|accountant|insurance|advertising_agency|it|architect|company|employment_agency|travel_agent|notary|financial)$"]']),
+    ("fun", "Досуг и развлечения", [
+        '["amenity"~"^(nightclub|cinema|karaoke_box|hookah_lounge|events_venue|internet_cafe|coworking_space)$"]',
+        '["leisure"~"^(escape_game|amusement_arcade|trampoline_park|water_park|miniature_golf|adult_gaming_centre|hackerspace)$"]',
+        '["shop"~"^(games|toys|music|musical_instrument|video_games|party|hobby|art|craft)$"]']),
     ("shops", "Магазины (всё остальное)", ['["shop"]']),
 ]
 KIND_RU = {
@@ -131,6 +138,14 @@ KIND_RU = {
     "insurance": "страхование", "advertising_agency": "реклама", "it": "IT-компания",
     "architect": "архитектор", "company": "компания", "employment_agency": "кадровое агентство",
     "travel_agent": "турагент", "notary": "нотариус", "financial": "финансы",
+    "nightclub": "ночной клуб", "cinema": "кинотеатр", "karaoke_box": "караоке",
+    "hookah_lounge": "кальянная", "events_venue": "зал для мероприятий", "internet_cafe": "компьютерный клуб",
+    "coworking_space": "коворкинг", "escape_game": "квест-комната", "amusement_arcade": "игровые автоматы",
+    "trampoline_park": "батутный парк", "water_park": "аквапарк", "miniature_golf": "мини-гольф",
+    "adult_gaming_centre": "игровой зал", "hackerspace": "хакерспейс", "games": "настольные игры",
+    "toys": "игрушки", "music": "музыкальный магазин", "musical_instrument": "музыкальные инструменты",
+    "video_games": "видеоигры", "party": "товары для праздника", "hobby": "товары для хобби",
+    "art": "художественный салон", "craft": "товары для рукоделия",
 }
 STATUSES = [("new", "Новый"), ("written", "Написал"), ("replied", "Ответил"), ("refused", "Отказ")]
 SITE_STATES = {"none": "нет сайта", "social": "только соцсеть", "found": "сайт нашёлся", "site": "есть сайт"}
@@ -190,6 +205,8 @@ REV = [0]  # растёт при каждом изменении базы, чт�
 def db():
     con = sqlite3.connect(DB_PATH, timeout=30)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA synchronous=NORMAL")  # вместе с WAL: запись в разы быстрее и так же надёжно
+    con.execute("PRAGMA cache_size=-32000")   # 32 МБ кэша на соединение
     return con
 
 
@@ -217,6 +234,17 @@ def init_db():
             if col not in have:
                 con.execute("ALTER TABLE places ADD COLUMN %s %s" % (col, decl))
         con.execute("CREATE INDEX IF NOT EXISTS places_state ON places(site_state)")
+        # Индексы под частые выборки: список, поиск сайтов, проверка, Instagram.
+        con.execute("CREATE INDEX IF NOT EXISTS places_state_hidden ON places(site_state, hidden, score)")
+        con.execute("CREATE INDEX IF NOT EXISTS places_city ON places(city)")
+        con.execute("CREATE INDEX IF NOT EXISTS places_name ON places(name)")
+    # WAL: окно читает список, пока потоки пишут результаты, и никто никого не ждёт.
+    with DB_LOCK:
+        con = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+        finally:
+            con.close()
 
 
 def get_settings():
@@ -554,17 +582,37 @@ def mark_chains():
 
 # ---------- открываем сайты ----------
 
+DNS_CACHE = {}  # домен -> ответ host_is_public: один домен спрашиваем у DNS один раз за запуск
+DNS_LOCK = threading.Lock()
+
+
 def host_is_public(host):
     """True: обычный адрес в интернете. False: локальный адрес. None: домена не существует."""
+    host = (host or "").lower().rstrip(".")
+    with DNS_LOCK:
+        if host in DNS_CACHE:
+            return DNS_CACHE[host]
     try:
         infos = socket.getaddrinfo(host, None)
-    except (socket.gaierror, UnicodeError, OSError):
-        return None
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0].split("%")[0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            return False
-    return True
+        answer = True
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                answer = False
+                break
+    except (socket.gaierror, UnicodeError, OSError, ValueError):
+        answer = None
+    with DNS_LOCK:
+        if len(DNS_CACHE) > 200000:
+            DNS_CACHE.clear()
+        DNS_CACHE[host] = answer
+    return answer
+
+
+def is_timeout(err):
+    """Сервер молчит (а не отказал): второй раз по http стучаться бессмысленно."""
+    reason = getattr(err, "reason", err)
+    return isinstance(reason, (socket.timeout, TimeoutError)) or "timed out" in str(reason).lower()
 
 
 class SafeRedirect(urllib.request.HTTPRedirectHandler):
@@ -575,7 +623,7 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def fetch_page(url, timeout=12):
+def fetch_page(url, timeout=PAGE_TIMEOUT):
     opener = urllib.request.build_opener(SafeRedirect)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; Zorko/0.3)",
                                                "Accept-Language": "ru,uk,en"})
@@ -594,16 +642,54 @@ def page_text(html):
     return re.sub(r"\s+", " ", re.sub(r"(?s)<[^>]+>", " ", text)).strip().lower()
 
 
-def open_domain(domain, timeout=8):
+def open_domain(domain, timeout=GUESS_TIMEOUT):
     """Пробует открыть домен. Возвращает (html, адрес) или (None, None)."""
     if host_is_public(domain) is not True:
         return None, None
-    for scheme in ("https://", "http://"):
-        try:
-            return fetch_page(scheme + domain, timeout=timeout)
-        except Exception:
-            continue
-    return None, None
+    try:
+        return fetch_page("https://" + domain, timeout=timeout)
+    except Exception as err:
+        # https промолчал: http даём короткий шанс, долго ждать второй раз незачем
+        second = 2 if is_timeout(err) else timeout
+    try:
+        return fetch_page("http://" + domain, timeout=second)
+    except Exception:
+        return None, None
+
+
+GUESS_POOL = None  # общий пул для подбора доменов, создаётся при первом поиске
+GUESS_POOL_LOCK = threading.Lock()
+
+
+def guess_pool():
+    global GUESS_POOL
+    with GUESS_POOL_LOCK:
+        if GUESS_POOL is None:
+            import concurrent.futures
+            GUESS_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS * 3,
+                                                               thread_name_prefix="guess")
+        return GUESS_POOL
+
+
+def try_guessed_domains(domains, place):
+    """Пробует все подобранные домены разом. Из подошедших берёт самый вероятный,
+    то есть тот, что раньше в списке, а не тот, что ответил первым."""
+    if not domains:
+        return "", ""
+    # Сначала только DNS: большинства подобранных доменов не существует, это видно за доли секунды.
+    pool = guess_pool()
+    alive = [d for d, ok in zip(domains, pool.map(host_is_public, domains)) if ok is True]
+    if not alive:
+        return "", ""
+
+    def probe(domain):
+        html, final = open_domain(domain)
+        return (final, guess_is_theirs(html, final, domain, place)) if html else ("", "")
+
+    for final, why in pool.map(probe, alive):  # map сохраняет порядок списка
+        if why:
+            return final, "подобран домен, " + why
+    return "", ""
 
 
 def name_tokens(name):
@@ -631,21 +717,39 @@ TRANSLIT_ALT = dict(TRANSLIT, **{"я": "ya", "ю": "yu", "є": "ye", "ї": "yi",
 
 def translit(word, table=None):
     table = table or TRANSLIT
+    import unicodedata  # é -> e, ó -> o: иначе «Édes» превращается в des
+    word = "".join(ch for ch in unicodedata.normalize("NFKD", word)
+                   if not unicodedata.combining(ch) or ch in "̆̈")  # й, ї оставляем
+    word = unicodedata.normalize("NFKC", word)
     return "".join(table.get(ch, ch if ch.isalnum() and ch.isascii() else "") for ch in word.lower())
+
+
+def name_words(name):
+    """Все слова названия, вместе с «кафе» и «coffee»: «Aroma Kava» -> ['aroma', 'kava']."""
+    import unicodedata  # Édes -> edes, но й и ї не трогаем
+    text = "".join(ch for ch in unicodedata.normalize("NFKD", (name or "").lower())
+                   if not unicodedata.combining(ch) or ch in "̆̈")
+    text = unicodedata.normalize("NFKC", text).replace("'", "").replace("’", "")
+    return [w for w in re.split(r"[^0-9a-zа-яёіїєґ]+", text) if w]
+
+
+def domain_bases(name):
+    """Имена доменов, которые действительно означают это название целиком.
+    «Aroma Kava» даёт aromakava, но не kava: kava.com — чужой сайт про кофе вообще."""
+    words = name_words(name)
+    significant = [w for w in words if w not in STOP_WORDS]
+    bases = []
+    for group in (words, significant):
+        for table in (TRANSLIT, TRANSLIT_ALT):
+            base = "".join(translit(w, table) for w in group)
+            if 3 <= len(base) <= 30 and base not in bases and not base.isdigit():
+                bases.append(base)
+    return bases
 
 
 def guess_domains(name, cc):
     """Домены, которые стоит попробовать для такого названия."""
-    tokens = name_tokens(name) or [t for t in re.split(r"[^0-9a-zа-яёіїєґ]+", (name or "").lower()) if t]
-    bases = []
-    for token in tokens[:3]:
-        word = translit(token)
-        if 3 <= len(word) <= 24 and word not in bases:
-            bases.append(word)
-    if len(tokens) > 1:
-        joined = translit(tokens[0]) + translit(tokens[1])
-        if 5 <= len(joined) <= 24 and joined not in bases:
-            bases.append(joined)
+    bases = domain_bases(name)
     tlds = {"ua": ["com.ua", "ua", "in.ua"], "pl": ["pl", "com.pl"], "ru": ["ru"],
             "de": ["de"], "cz": ["cz"], "sk": ["sk"], "ro": ["ro"], "md": ["md"]}.get(cc, [cc] if cc else [])
     out = []
@@ -655,6 +759,121 @@ def guess_domains(name, cc):
             if tld and domain not in out:
                 out.append(domain)
     return out[:8]
+
+
+STREET_WORDS = {"вулиця", "вул", "улица", "ул", "проспект", "просп", "пр", "площа", "площадь", "пл",
+                "провулок", "пров", "переулок", "пер", "бульвар", "бульв", "шосе", "шоссе", "набережна",
+                "набережная", "узвіз", "спуск", "street", "avenue", "str"}
+
+
+def place_spots(place):
+    """Слова, по которым видно, что страница про это место: (город во всех написаниях, улица)."""
+    spots = set()
+    city = (place.get("city") or "").strip().lower()
+    if city:
+        forms = {city, (CITY_UA.get(city) or "").lower()}
+        for form in list(forms):
+            if form:
+                forms.add(form.replace("ї", "є"))  # Київ -> у Києві
+                for table in (TRANSLIT, TRANSLIT_ALT):
+                    latin = translit(form, table)
+                    forms.add(latin)
+                    forms.add(CITY_ALIASES.get(latin, ""))
+        for form in forms:
+            if len(form) >= 4:
+                spots.add(form[:-1] if not form.isascii() and len(form) > 4 else form)  # Львів/Львові
+    street = set()
+    for word in name_words(place.get("address") or ""):
+        if len(word) >= 5 and word not in STREET_WORDS and not word.isdigit():
+            street.add(word[:-1] if not word.isascii() else word)  # Хрещатик/Хрещатику
+    return {x for x in spots if len(x) >= 4}, street
+
+
+# Слова, которые обязательно есть на сайте заведения такого рода. Они отсекают тёзок:
+# «Liberty» — кафе, а liberty.ua — веб-студия; «Орнамент» — кофейня, а ornament.ua — турфирма.
+KIND_HINTS = {
+    "food": ("меню", "menu", "кафе", "кав", "coffee", "кофе", "ресторан", "restaurant", "бар ", "bar ",
+             "паб ", "pub ", "доставк", "delivery", "страв", "блюд", "кухн", "kitchen", "піц", "пицц",
+             "pizza", "суш", "sushi", "випічк", "выпечк", "хліб", "хлеб", "bakery", "десерт", "торт",
+             "пив", "beer", "вин", "wine", "столик", "бронюв", "брониров", "сніданк", "завтрак", "food"),
+    "beauty": ("салон", "манікюр", "маникюр", "стриж", "hair", "barber", "барбер", "beauty", "космет",
+               "nail", "нігт", "ногт", "масаж", "массаж", "spa ", "спа ", "тату", "tattoo", "брів", "бров"),
+    "auto": ("авто", "auto", "шин", "мийк", "мойк", "техобслуг", "ремонт", "запчаст", "двигун", "двигат"),
+    "med": ("клінік", "клиник", "стомат", "dental", "лікар", "врач", "аптек", "pharm", "ветерин", "vet",
+            "оптик", "лаборатор", "аналіз", "анализ", "прийом", "прием", "медич", "медиц"),
+    "stay": ("готел", "гостин", "hotel", "hostel", "хостел", "номер", "room", "бронюв", "брониров",
+             "проживан", "заселен"),
+    "sport": ("фітнес", "фитнес", "fitness", "трену", "трени", "gym", "спорт", "sport", "абонемент"),
+    "edu": ("курс", "школ", "school", "навчан", "обучен", "урок", "занят", "дитяч", "детск"),
+}
+
+
+def kind_group(kind_ru):
+    """«кафе» -> food: по русскому названию вида находим его категорию."""
+    osm = next((k for k, v in KIND_RU.items() if v == kind_ru), kind_ru)
+    for key, _title, filters in CATEGORIES:
+        if any(re.search(r"[\"|(]%s[\"|)]" % re.escape(osm), f) for f in filters):
+            return key
+    return ""
+
+
+def kind_fits(text, place, need=2):
+    """Есть ли на странице хотя бы need разных слов из лексики такого заведения.
+    Сравниваем с началом слова: «кав» — это «кава», но не «цікаво»; «бар » — только слово целиком.
+    Одного слова мало: «меню» есть на любом сайте, «доставка» — в любом магазине."""
+    hints = KIND_HINTS.get(kind_group(place.get("kind") or ""))
+    if not hints:
+        return True
+    words = " " + " ".join(name_words(text)) + " "
+    return sum(1 for h in hints if " " + h in words) >= need
+
+
+def same_site(final, domain):
+    host = (urllib.parse.urlparse(final).hostname or "").lower()
+    return host == domain or host == "www." + domain
+
+
+def guess_is_theirs(html, final, domain, place):
+    """Правда ли, что подобранный домен — сайт именно этого заведения. Лучше пропустить
+    настоящий сайт, чем выкинуть из списка заведение, которому сайт на самом деле нужен."""
+    text = page_text(html)
+    if len(text) < 120 or any(w in text for w in PARKED):
+        return ""
+    digits = re.sub(r"\D", "", place.get("phone") or "")
+    if len(digits) >= 9 and digits[-9:] in re.sub(r"\D", "", text):
+        return "телефон совпал"
+    if not same_site(final, domain):
+        return ""  # увёл на другой сайт: nba.com/bucks для «Bucks coffee»
+    if domain.split(".")[0] not in domain_bases(place.get("name")):
+        return ""
+    words = " " + " ".join(name_words(text)) + " "
+    forms = set()
+    for table in (TRANSLIT, TRANSLIT_ALT):
+        forms.add(" ".join(translit(w, table) for w in name_words(place.get("name"))))
+    forms.add(" ".join(name_words(place.get("name"))))
+    compact = re.sub(r"[^0-9a-zа-яёіїєґ]+", "", text)
+    if not any(f and (" %s " % f in words or (len(f) >= 6 and f.replace(" ", "") in compact)) for f in forms):
+        return ""
+    city, street = place_spots(place)
+    if any(spot in text for spot in street):
+        return "название и улица совпали"
+    # Город упоминают почти все сайты страны, поэтому одного города хватает только для
+    # названия из двух слов и больше: «Grade Coffee» — да, «Beer» или «Tomato» — нет.
+    if not any(spot in text for spot in city) or not kind_fits(text, place):
+        return ""  # город не тот, или на странице нет ничего про такое заведение
+    words_all = name_words(place.get("name"))
+    significant = [w for w in words_all if w not in STOP_WORDS]
+    if len(words_all) >= 2 and significant:
+        return "название и город совпали"
+    # Одно слово: длинное и стоит в заголовке страницы — это бренд (Київхліб, Okwine),
+    # короткое обычное слово (Beer, Tomato, Надія) без улицы или телефона не принимаем.
+    title = " ".join(name_words(html_lib.unescape(
+        (re.search(r"(?is)<title[^>]*>(.{0,300}?)</title>", html) or ["", ""])[1])))
+    title_latin = translit(title)
+    if significant and len(significant[0]) >= 7 and kind_fits(text, place, need=3) and any(
+            f.replace(" ", "") in (title + title_latin).replace(" ", "") for f in forms if f):
+        return "название в заголовке и город совпали"
+    return ""
 
 
 INSTA_LOCK = threading.Lock()
@@ -795,13 +1014,7 @@ def find_site(place, known_names):
             return site, "Wikidata"
 
     # 4. Подбор домена из названия, с проверкой, что страница про это заведение.
-    for domain in guess_domains(name, place["cc"]):
-        html, final = open_domain(domain)
-        if html:
-            why = page_matches(html, name, phone)
-            if why:
-                return final, "подобран домен, " + why
-    return "", ""
+    return try_guessed_domains(guess_domains(name, place["cc"]), place)
 
 
 def check_site(website):
@@ -819,9 +1032,10 @@ def check_site(website):
         html, final = fetch_page("https://" + rest)
         if final.lower().startswith("http://"):
             issues.append("нет HTTPS")
-    except Exception:
+    except Exception as err:
         try:
-            html, final = fetch_page("http://" + rest)
+            # Если https промолчал, http даём короткий шанс: старые сайты иногда без https вовсе.
+            html, final = fetch_page("http://" + rest, timeout=3 if is_timeout(err) else PAGE_TIMEOUT)
             issues.append("нет HTTPS")
         except Exception:
             return ["сайт не открывается"]
@@ -1213,6 +1427,14 @@ KIND_UA = {
     "страхование": "страхування", "реклама": "реклама", "IT-компания": "IT-компанія",
     "архитектор": "архітектор", "компания": "компанія", "кадровое агентство": "кадрова агенція",
     "турагент": "турагент", "нотариус": "нотаріус", "финансы": "фінанси",
+    "ночной клуб": "нічний клуб", "кинотеатр": "кінотеатр", "караоке": "караоке",
+    "кальянная": "кальянна", "зал для мероприятий": "зала для подій", "компьютерный клуб": "комп'ютерний клуб",
+    "коворкинг": "коворкінг", "квест-комната": "квест-кімната", "игровые автоматы": "ігрові автомати",
+    "батутный парк": "батутний парк", "аквапарк": "аквапарк", "мини-гольф": "міні-гольф",
+    "игровой зал": "ігрова зала", "хакерспейс": "хакерспейс", "настольные игры": "настільні ігри",
+    "игрушки": "іграшки", "музыкальный магазин": "музичний магазин", "музыкальные инструменты": "музичні інструменти",
+    "видеоигры": "відеоігри", "товары для праздника": "товари для свята", "товары для хобби": "товари для хобі",
+    "художественный салон": "художній салон", "товары для рукоделия": "товари для рукоділля",
 }
 # Города, записанные в карте по-русски, в украинском письме пишем по-украински.
 CITY_UA = {
@@ -1602,75 +1824,199 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Zorko</title>
+<meta name="theme-color" content="#030303">
 <style>
-:root{--bg:#000;--card:#0b0b0c;--ink:#f5f5f7;--mute:#a1a1a6;--line:#27272b;--acc:#f5f5f7;--acc-ink:#000;--good:#7ee0a1;--warn:#ffcf70;--bad:#ff8f8f}
+:root{
+  color-scheme:dark;
+  --bg:#030303;--card:rgba(9,9,11,.74);--card2:#0c0c0f;
+  --ink:#F2F2F6;--ink2:#C6C7D2;--mute:#8E8FA0;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);
+  --acc:#FF8F8F;--acc2:#FF3030;--acc-rgb:255,120,120;--acc-ink:#1a0707;
+  --good:#6FD39A;--warn:#FFCF70;--bad:#FF6B6B;
+  --font:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Roboto,sans-serif;
+  --disp:"Segoe UI Variable Display","Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+  --mono:"Cascadia Mono","Cascadia Code","JetBrains Mono",Consolas,ui-monospace,monospace;
+  --e2:cubic-bezier(.16,1,.3,1);--e3:cubic-bezier(.77,0,.18,1);--eo:cubic-bezier(.23,1,.32,1);
+  --r:8px;--gut:clamp(16px,4vw,56px)
+}
 *{box-sizing:border-box}
-html{color-scheme:dark}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Segoe UI",system-ui,sans-serif;
-  background-image:radial-gradient(rgba(255,255,255,.1) 1px,transparent 1.2px);background-size:22px 22px}
-main{max-width:1500px;margin:0 auto;padding:20px 16px 56px;display:flex;flex-direction:column;gap:16px}
-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
-.brand{display:flex;align-items:center;gap:10px;font-size:22px;font-weight:700}
-.panel{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px}
-.row{display:flex;flex-wrap:wrap;gap:12px;align-items:end}
-label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute)}
-input,select,textarea,button{font:inherit;color:var(--ink);background:#000;border:1px solid var(--line);border-radius:10px;padding:9px 12px;min-height:42px}
-input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
-button{cursor:pointer}
-button:hover{border-color:var(--acc)}
-button.main{background:var(--acc);color:var(--acc-ink);border-color:var(--acc);font-weight:700}
-button:disabled{opacity:.45;cursor:default}
+html{color-scheme:dark;scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 var(--font);-webkit-font-smoothing:antialiased;overflow-x:hidden}
+::selection{background:rgba(var(--acc-rgb),.35);color:#fff}
+.mono{font-family:var(--mono);font-size:11.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--mute)}
+
+/* фон: живая сетка + вуаль */
+#bg{position:fixed;inset:0;width:100%;height:100%;display:block;z-index:0}
+.veil{position:fixed;inset:0;z-index:0;pointer-events:none;
+  background:linear-gradient(90deg,rgba(3,3,3,.92) 0,rgba(3,3,3,.82) 34%,rgba(3,3,3,.38) 68%,rgba(3,3,3,.14) 100%)}
+.veil2{position:fixed;inset:0;z-index:0;pointer-events:none;background:rgba(3,3,3,.86);opacity:var(--vs,0);transition:opacity .2s linear}
+
+/* прелоадер-счётчик */
+#pre{position:fixed;inset:0;z-index:50;background:var(--bg);display:flex;align-items:flex-end;justify-content:space-between;
+  padding:var(--gut);transition:transform 1.1s var(--e3)}
+#pre .n{font:600 clamp(64px,12vw,160px)/.85 var(--disp);letter-spacing:-.04em;font-variant-numeric:tabular-nums}
+#pre .l{position:absolute;left:0;bottom:0;height:2px;width:100%;background:linear-gradient(90deg,var(--acc2),var(--acc));transform-origin:left;transform:scaleX(var(--p,0));transition:transform .25s var(--eo);box-shadow:0 0 18px rgba(var(--acc-rgb),.6)}
+body.ld #pre{transform:translateY(-100%)}
+#pre[hidden]{display:none}
+
+/* раскладка */
+main{position:relative;z-index:1;max-width:1560px;margin:0 auto;padding:0 var(--gut) 40px;display:flex;flex-direction:column;gap:22px}
+header{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;
+  padding:18px 0;margin:0 calc(-1 * var(--gut));padding-left:var(--gut);padding-right:var(--gut);
+  transition:background .3s,backdrop-filter .3s,border-color .3s;border-bottom:1px solid transparent}
+header.sc{background:rgba(3,3,3,.72);backdrop-filter:blur(14px) saturate(1.2);border-bottom-color:var(--line)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:650;font-size:15px;letter-spacing:-.005em}
+.brand svg{color:var(--acc);transition:transform .6s var(--e2)}
+.brand:hover svg{transform:rotate(90deg)}
+#stats{font-family:var(--mono);font-size:11.5px;letter-spacing:.06em;color:var(--mute);text-align:right}
+
+/* герой */
+.hero{min-height:min(74svh,720px);display:flex;flex-direction:column;justify-content:flex-end;gap:18px;padding:8vh 0 12px}
+.hero h1{font:650 clamp(38px,6.2vw,92px)/1.02 var(--disp);letter-spacing:-.035em;margin:0;max-width:13ch;text-wrap:balance}
+.hero h1 .acc{color:var(--acc)}
+.lead{font-size:clamp(15px,1.25vw,18px);color:var(--ink2);max-width:52ch;margin:0;text-wrap:pretty}
+.wd{display:inline-block;overflow:hidden;vertical-align:top;padding-bottom:.08em;margin-bottom:-.08em}
+.wd>span{display:inline-block;transform:translateY(115%);transition:transform 1.2s var(--e2)}
+.in .wd>span{transform:none}
+.tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-top:18px}
+.tile{background:rgba(5,5,7,.78);backdrop-filter:blur(10px);padding:16px 18px;display:flex;flex-direction:column;gap:6px;transition:background .3s}
+.tile:hover{background:rgba(14,14,18,.9)}
+.tile b{font:600 clamp(26px,2.6vw,38px)/1 var(--disp);letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.tile.hot b{color:var(--acc)}
+@media (max-width:760px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.tile:first-child{grid-column:1/-1}#stats{display:none}}
+
+/* reveal */
+[data-r]{opacity:0;transform:translateY(22px);transition:opacity .9s var(--e2),transform 1.1s var(--e2);transition-delay:var(--dl,0s)}
+[data-r].in{opacity:1;transform:none}
+
+/* секции */
+.sec-h{display:flex;align-items:baseline;gap:14px;margin:0 0 14px;flex-wrap:wrap}
+.sec-h h2{font:650 clamp(20px,1.8vw,26px)/1.1 var(--disp);letter-spacing:-.02em;margin:0}
+.sec-h .hint{margin-left:auto;text-transform:none;letter-spacing:.02em}
+.panel{position:relative;background:var(--card);backdrop-filter:blur(16px) saturate(1.15);border:1px solid var(--line);border-radius:14px;padding:20px}
+.panel:before{content:"";position:absolute;inset:-1px;border-radius:inherit;pointer-events:none;padding:1px;
+  background:radial-gradient(420px circle at var(--mx,50%) var(--my,-200px),rgba(var(--acc-rgb),.45),transparent 60%);
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:end}
+label{display:flex;flex-direction:column;gap:6px;font-family:var(--mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
+input,select,textarea,button{font:inherit;font-family:var(--font);font-size:14px;letter-spacing:0;text-transform:none;color:var(--ink);
+  background:rgba(255,255,255,.025);border:1px solid var(--line2);border-radius:var(--r);padding:9px 13px;min-height:44px;
+  transition:border-color .2s,background-color .2s var(--eo),box-shadow .25s var(--eo),transform .16s var(--eo),opacity .2s}
+input::placeholder,textarea::placeholder{color:#5d5e6b}
+input:hover,select:hover,textarea:hover{border-color:rgba(255,255,255,.26)}
+input:focus,select:focus,textarea:focus{outline:none;border-color:rgba(var(--acc-rgb),.7);box-shadow:0 0 0 4px rgba(var(--acc-rgb),.12);background:rgba(255,255,255,.04)}
+select{appearance:none;padding-right:34px;background-image:linear-gradient(45deg,transparent 50%,var(--mute) 50%),linear-gradient(135deg,var(--mute) 50%,transparent 50%);
+  background-position:calc(100% - 17px) 52%,calc(100% - 12px) 52%;background-size:5px 5px;background-repeat:no-repeat}
+select option{background:#111114;color:var(--ink)}
+button:focus-visible,a:focus-visible,.check:focus-within{outline:2px solid rgba(var(--acc-rgb),.8);outline-offset:2px}
+button{cursor:pointer;white-space:nowrap;touch-action:manipulation}
+button:hover{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.3)}
+button:active{transform:scale(.97)}
+button.main{background:var(--ink);color:#0a0a0c;border-color:var(--ink);font-weight:600}
+button.main:hover{background:#fff;box-shadow:0 0 0 4px rgba(var(--acc-rgb),.16),0 10px 40px -10px rgba(var(--acc-rgb),.55)}
+button:disabled{opacity:.4;cursor:default;transform:none;box-shadow:none}
+#stop-btn:not(:disabled){border-color:rgba(var(--acc-rgb),.6);color:var(--acc)}
 .grow{flex:1 1 220px}
-.check{flex-direction:row;align-items:center;gap:8px;min-height:42px;font-size:15px;color:var(--ink);padding:0 10px;border:1px solid var(--line);border-radius:10px;cursor:pointer}
-.check input{min-height:0;padding:0;width:17px;height:17px}
-.check:hover{border-color:var(--acc)}
-.cats{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
-.bar{height:8px;border-radius:8px;background:var(--line);overflow:hidden}
-.bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .4s}
-.muted{color:var(--mute);font-size:14px}
+.check{flex-direction:row;align-items:center;gap:9px;min-height:40px;font:14px var(--font);letter-spacing:0;text-transform:none;color:var(--ink2);
+  padding:0 14px;border:1px solid var(--line2);border-radius:999px;cursor:pointer;user-select:none;transition:border-color .2s,background-color .2s,color .2s}
+.check input{min-height:0;padding:0;width:15px;height:15px;accent-color:var(--acc2);margin:0}
+.check:hover{border-color:rgba(255,255,255,.3);color:var(--ink)}
+.check:has(input:checked){border-color:rgba(var(--acc-rgb),.55);background:rgba(var(--acc-rgb),.08);color:var(--ink)}
+.cats{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.bar{position:relative;height:3px;border-radius:3px;background:var(--line);overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--acc2),var(--acc));box-shadow:0 0 14px rgba(var(--acc-rgb),.7);transition:width .5s var(--eo)}
+body.busy .bar:after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.35),transparent);width:30%;animation:sweep 1.6s linear infinite}
+@keyframes sweep{from{transform:translateX(-100%)}to{transform:translateX(400%)}}
+.muted{color:var(--mute);font-size:13.5px}
 .err{color:var(--bad)}
-.wrap{overflow-x:auto}
-table{width:100%;border-collapse:collapse;min-width:1060px}
-th{font-size:13px;color:var(--mute);text-align:left;font-weight:500;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
-td{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}
-tr.dim td{opacity:.55}
+#job-msg{font-family:var(--mono);font-size:12px;letter-spacing:.02em}
+.wrap{overflow:auto;max-height:78vh;border:1px solid var(--line);border-radius:12px;background:rgba(3,3,4,.55)}
+table{width:100%;border-collapse:separate;border-spacing:0;min-width:1060px}
+th{position:sticky;top:0;z-index:2;background:#0a0a0d;font-family:var(--mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--mute);
+  text-align:left;font-weight:500;padding:12px;border-bottom:1px solid var(--line2);white-space:nowrap}
+td{padding:12px;border-bottom:1px solid var(--line);vertical-align:top;font-size:14px;transition:background-color .2s}
+tr.dim td{opacity:.5}
 tr.pick{cursor:pointer}
-tr.pick:hover td{background:#141416}
-.score{display:inline-block;min-width:38px;text-align:center;padding:3px 6px;border-radius:8px;border:1px solid var(--line);font-variant-numeric:tabular-nums;font-weight:700}
-.score.hi{background:var(--acc);color:var(--acc-ink);border-color:var(--acc)}
-.tag{display:inline-block;margin:0 4px 4px 0;padding:2px 8px;border-radius:999px;border:1px solid var(--line);font-size:13px}
-.tag.none{background:var(--acc);color:var(--acc-ink);border-color:var(--acc)}
-.tag.bad{border-color:var(--warn);color:var(--warn)}
-.tag.ok{border-color:var(--good);color:var(--good)}
-a{color:var(--ink)}
-td input{width:100%;min-width:150px;min-height:36px;padding:6px 8px}
-td select,td button,td a.mini{min-height:36px;padding:6px 8px}
-a.mini{display:inline-block;border:1px solid var(--line);border-radius:10px;text-decoration:none;text-align:center}
-a.mini:hover{border-color:var(--acc)}
-dialog{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:16px;padding:20px;width:min(640px,92vw)}
-dialog::backdrop{background:rgba(0,0,0,.7)}
-textarea{width:100%;min-height:220px;resize:vertical}
-footer{color:var(--mute);font-size:13px}
-#toast{position:fixed;right:16px;bottom:16px;max-width:min(560px,90vw);padding:12px 16px;background:var(--acc);color:var(--acc-ink);border-radius:12px;font-weight:600;opacity:0;pointer-events:none;transition:opacity .2s;overflow-wrap:anywhere}
-#toast.on{opacity:1}
-.more{display:flex;justify-content:center;padding-top:12px}
+tr.pick:hover td{background:rgba(255,255,255,.028)}
+tr.pick:hover td:first-child{box-shadow:inset 2px 0 0 var(--acc)}
+tr.pick td:nth-child(2)>div:first-child{text-decoration:none!important;font-weight:600!important;transition:color .2s}
+tr.pick:hover td:nth-child(2)>div:first-child{color:var(--acc)}
+.score{display:inline-block;min-width:40px;text-align:center;padding:4px 6px;border-radius:6px;border:1px solid var(--line2);font:600 12.5px var(--mono);font-variant-numeric:tabular-nums}
+.score.hi{background:var(--acc);color:var(--acc-ink);border-color:var(--acc);box-shadow:0 0 18px -4px rgba(var(--acc-rgb),.8)}
+.tag{display:inline-block;margin:0 4px 4px 0;padding:2px 9px;border-radius:999px;border:1px solid var(--line2);font-size:12.5px;color:var(--ink2)}
+.tag.none{border-color:rgba(var(--acc-rgb),.5);color:var(--acc);background:rgba(var(--acc-rgb),.08)}
+.tag.bad{border-color:rgba(255,207,112,.45);color:var(--warn)}
+.tag.ok{border-color:rgba(111,211,154,.45);color:var(--good)}
+a{color:var(--ink);text-decoration-color:rgba(255,255,255,.25);text-underline-offset:3px;transition:color .2s,text-decoration-color .2s}
+a:hover{color:var(--acc);text-decoration-color:currentColor}
+td input{width:100%;min-width:150px;min-height:36px;padding:6px 9px}
+td select,td button,td a.mini{min-height:34px;padding:6px 10px;font-size:13px}
+a.mini{display:inline-block;border:1px solid var(--line2);border-radius:var(--r);text-decoration:none;text-align:center;font-size:13px;color:var(--ink2);
+  transition:border-color .2s,color .2s,background-color .2s}
+a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rgba(var(--acc-rgb),.07)}
+dialog{background:var(--card2);color:var(--ink);border:1px solid var(--line2);border-radius:16px;padding:24px;width:min(680px,92vw);
+  box-shadow:0 40px 120px -20px rgba(0,0,0,.9),0 0 0 1px rgba(var(--acc-rgb),.06)}
+dialog[open]{animation:dlg .45s var(--e2)}
+@keyframes dlg{from{opacity:0;transform:translateY(16px) scale(.98)}to{opacity:1;transform:none}}
+dialog::backdrop{background:rgba(0,0,0,.62);backdrop-filter:blur(6px)}
+dialog h2{font-family:var(--disp);letter-spacing:-.02em}
+textarea{width:100%;min-height:240px;resize:vertical;line-height:1.55}
+#draft-tabs button.main{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}
+#toast{position:fixed;right:16px;bottom:16px;z-index:60;max-width:min(560px,90vw);padding:13px 16px 13px 18px;background:rgba(14,14,18,.92);backdrop-filter:blur(14px);
+  color:var(--ink);border:1px solid var(--line2);border-radius:10px;font-size:14px;opacity:0;transform:translateY(12px);pointer-events:none;
+  transition:opacity .3s var(--eo),transform .45s var(--e2);overflow-wrap:anywhere;box-shadow:inset 3px 0 0 var(--acc),0 20px 60px -20px #000}
+#toast.on{opacity:1;transform:none}
+.more{display:flex;justify-content:center;padding-top:14px}
+
+/* подвал и вордмарк */
+footer{position:relative;z-index:1;padding:30px var(--gut) 0;color:var(--mute);font-size:13px;display:flex;flex-direction:column;gap:6px;overflow:hidden}
+footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.wm{display:flex;justify-content:space-between;font:700 10px/0.78 var(--disp);letter-spacing:-.05em;color:transparent;-webkit-text-stroke:1px rgba(255,255,255,.22);
+  margin:28px 0 -0.06em;user-select:none;white-space:nowrap}
+.wm span{display:inline-block;transform:translateY(var(--y,0px));transition:transform .5s var(--e2),color .5s,-webkit-text-stroke-color .5s}
+.wm span.hot{color:rgba(var(--acc-rgb),.12);-webkit-text-stroke-color:rgba(var(--acc-rgb),.55)}
+.mag{will-change:transform}
+
+@media (prefers-reduced-motion:reduce){
+  *,*:before,*:after{transition-duration:.01ms!important;animation:none!important}
+  [data-r]{opacity:1;transform:none}.wd>span{transform:none}
+}
 </style>
 </head>
 <body>
+<canvas id="bg" aria-hidden="true"></canvas>
+<div class="veil" aria-hidden="true"></div>
+<div class="veil2" aria-hidden="true"></div>
+<div id="pre" aria-hidden="true"><span class="mono">Zorko · загрузка базы</span><span class="n">000</span><i class="l"></i></div>
 <main>
 <header>
   <div class="brand">
-    <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true" fill="currentColor"><circle cx="9" cy="5" r="2.7"/><circle cx="16.5" cy="5" r="2.7"/><circle cx="24" cy="5" r="2.7"/><circle cx="24" cy="10.5" r="2.7"/><circle cx="16.5" cy="16" r="2.7"/><circle cx="9" cy="21.5" r="2.7"/><circle cx="9" cy="27" r="2.7"/><circle cx="16.5" cy="27" r="2.7"/><circle cx="24" cy="27" r="2.7"/></svg>
+    <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true" fill="currentColor"><circle cx="9" cy="5" r="2.7"/><circle cx="16.5" cy="5" r="2.7"/><circle cx="24" cy="5" r="2.7"/><circle cx="24" cy="10.5" r="2.7"/><circle cx="16.5" cy="16" r="2.7"/><circle cx="9" cy="21.5" r="2.7"/><circle cx="9" cy="27" r="2.7"/><circle cx="16.5" cy="27" r="2.7"/><circle cx="24" cy="27" r="2.7"/></svg>
     Zorko
   </div>
-  <div class="muted" id="stats">Заведений в базе: 0</div>
+  <div id="stats">Заведений в базе: 0</div>
 </header>
 
-<section class="panel" aria-label="Поиск заведений">
+<section class="hero" aria-label="Zorko">
+  <div class="mono" data-r>Поиск заведений без сайта · OpenStreetMap</div>
+  <h1>Заведения, которым <span class="acc">нужен сайт</span></h1>
+  <p class="lead" data-r>Zorko проходит город по карте, сам ищет и проверяет сайты, а для каждого заведения собирает первое сообщение — под его вид, город и то, что нашлось.</p>
+  <div class="tiles" data-r aria-label="База">
+    <div class="tile"><span class="mono">В базе</span><b id="t-total">0</b></div>
+    <div class="tile hot"><span class="mono">Без сайта</span><b id="t-none">0</b></div>
+    <div class="tile"><span class="mono">Только соцсеть</span><b id="t-social">0</b></div>
+    <div class="tile"><span class="mono">Сайт нашёлся</span><b id="t-found">0</b></div>
+    <div class="tile"><span class="mono">Сайт в карте</span><b id="t-site">0</b></div>
+  </div>
+</section>
+
+<section aria-label="Поиск заведений" data-r>
+<div class="sec-h"><span class="mono">01 / 03</span><h2>Поиск</h2><span class="mono hint">категории, город — и Zorko пройдёт его квадратами</span></div>
+<div class="panel">
   <form class="row" id="scan-form">
     <label class="grow">Город, можно несколько через запятую<input id="city" placeholder="Львов, Дрогобыч" required></label>
-    <button class="main" id="scan-btn" type="submit">Найти заведения</button>
-    <button id="check-btn" type="button" title="Для тех, у кого сайт не указан в карте, Zorko попробует найти сайт сам, а найденные сайты проверит">Искать и проверять сайты</button>
+    <button class="main mag" id="scan-btn" type="submit">Найти заведения</button>
+    <button class="mag" id="check-btn" type="button" title="Для тех, у кого сайт не указан в карте, Zorko попробует найти сайт сам, а найденные сайты проверит">Искать и проверять сайты</button>
     <button id="stop-btn" type="button" disabled>Остановить</button>
     <button id="ping-btn" type="button" title="Покажет, отвечают ли серверы карт вашему компьютеру">Проверить связь</button>
   </form>
@@ -1683,18 +2029,24 @@ footer{color:var(--mute);font-size:13px}
     <div class="bar" role="progressbar" aria-label="Ход задачи" aria-valuemin="0" aria-valuemax="100" id="bar"><i></i></div>
     <div class="muted" id="job-msg">Выберите категории, введите город и нажмите «Найти заведения».</div>
   </div>
+</div>
 </section>
 
-<section class="panel" aria-label="Ваши данные для черновиков">
+<section aria-label="Ваши данные для черновиков" data-r>
+<div class="sec-h"><span class="mono">02 / 03</span><h2>Подпись</h2><span class="mono hint">попадёт в каждый черновик</span></div>
+<div class="panel">
   <div class="row">
     <label class="grow">Ваше имя, для черновика сообщения<input id="my-name" placeholder="Например: Андрей"></label>
     <label class="grow" style="flex-grow:3">Что вы предлагаете<input id="offer" placeholder="делаю сайты для местного бизнеса"></label>
     <label>Язык сообщений<select id="lang"><option value="ua">Українська</option><option value="ru">Русский</option></select></label>
   </div>
-  <div class="muted" style="margin-top:8px">Текст собирается под каждое заведение отдельно: по его виду, городу и тому, что нашлось у его сайта.</div>
+  <div class="muted" style="margin-top:10px">Текст собирается под каждое заведение отдельно: по его виду, городу и тому, что нашлось у его сайта.</div>
+</div>
 </section>
 
-<section class="panel" aria-label="Заведения">
+<section aria-label="Заведения" data-r>
+<div class="sec-h"><span class="mono">03 / 03</span><h2>Заведения</h2><span class="mono hint">нажмите на строку — соберётся текст</span></div>
+<div class="panel">
   <div class="row" style="margin-bottom:12px">
     <label>Сайт<select id="f-site">
       <option value="lead">Кому нужен сайт</option>
@@ -1730,10 +2082,14 @@ footer{color:var(--mute);font-size:13px}
     </table>
   </div>
   <div class="more"><button type="button" id="more-btn" hidden>Показать ещё</button></div>
+</div>
 </section>
 
-<footer>Данные карты © участники OpenStreetMap. Zorko ничего никому не отправляет: писать заведениям решаете и пишете вы сами.</footer>
 </main>
+<footer>
+  <div class="row2"><span>Данные карты © участники OpenStreetMap. Zorko ничего никому не отправляет: писать заведениям решаете и пишете вы сами.</span><span class="mono">Zorko · база хранится у вас</span></div>
+  <div class="wm" aria-hidden="true">ZORKO</div>
+</footer>
 
 <dialog id="draft-dlg" aria-labelledby="draft-title">
   <h2 id="draft-title" style="margin:0 0 4px;font-size:20px">Черновик сообщения</h2>
@@ -2020,6 +2376,7 @@ async function refresh() {
   $('#stats').textContent = 'В базе: ' + total + ' · без сайта: ' + (st.none || 0) + ' · только соцсеть: ' +
     (st.social || 0) + ' · сайт нашёлся: ' + (st.found || 0) + ' · сайт в карте: ' + (st.site || 0) +
     (st.hidden ? ' · скрыто: ' + st.hidden : '');
+  if (window.setTiles) window.setTiles(st, j);
   const editing = document.activeElement && document.activeElement.closest('#rows');
   if (s.rev !== rev && !editing) await loadPlaces();
 }
@@ -2089,6 +2446,183 @@ $('#copy-btn').addEventListener('click', async () => {
   catch (e) { t.select(); $('#copy-msg').textContent = 'Нажмите Ctrl+C, чтобы скопировать'; }
 });
 tick();
+</script>
+<script>
+// ---------- оформление: фон-сетка, прелоадер, появление, счётчики ----------
+(() => {
+  const RM = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const FINE = matchMedia('(hover: hover) and (pointer: fine)').matches;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  // Живая сетка: высокие клетки, яркость от медленного шума. Пока Zorko работает,
+  // по сетке ходит луч радара, а у курсора клетки подсвечиваются.
+  const cv = document.getElementById('bg'), cx = cv.getContext('2d', { alpha: false });
+  let W = 0, H = 0, DPR = 1, mx = -9999, my = -9999, sx = -9999, sy = -9999, last = 0, t0 = performance.now();
+  const CW = 7, CH = 22, GAP = 2;
+  function size() {
+    DPR = Math.min(1.5, window.devicePixelRatio || 1);
+    W = innerWidth; H = innerHeight;
+    cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+    cx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  function hash(i, j) {
+    let h = (i * 374761393 + j * 668265263) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+  }
+  function noise(x, y) {
+    const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+    const u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
+    const a = hash(ix, iy), b = hash(ix + 1, iy), c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  }
+  function frame(now) {
+    if (!RM) requestAnimationFrame(frame);
+    if (document.hidden || now - last < 33) return; // ~30 кадров в секунду хватает
+    last = now;
+    const busy = document.body.classList.contains('busy');
+    const t = (now - t0) / 1000 * (busy ? 2.2 : 1);
+    sx += (mx - sx) * .12; sy += (my - sy) * .12;
+    cx.fillStyle = '#030303'; cx.fillRect(0, 0, W, H);
+    const cols = Math.ceil(W / (CW + GAP)), rows = Math.ceil(H / (CH + GAP));
+    const sweep = busy ? ((t * .09) % 1.3 - .15) * W : -1e9;
+    const hot = [];
+    cx.fillStyle = '#fff';
+    for (let j = 0; j < rows; j++) {
+      const y = j * (CH + GAP);
+      for (let i = 0; i < cols; i++) {
+        const x = i * (CW + GAP);
+        let n = noise(i * .055 + t * .05, j * .16 - t * .035) * .7 + noise(i * .14 - t * .08, j * .4 + t * .03) * .3;
+        let v = clamp((n - .38) / .5, 0, 1); v = v * v * .42 + .035;
+        v *= .55 + .45 * (x / W); // справа светлее, слева спокойнее — там текст
+        const dx = x - sx, dy = (y - sy) * .7, d2 = dx * dx + dy * dy;
+        if (d2 < 90000) v += Math.exp(-d2 / 14000) * .32;
+        if (busy) { const ds = x - sweep; if (ds < 0 && ds > -260) v += Math.exp(ds / 70) * .3; }
+        if (v > .3) hot.push(x, y, v);
+        cx.globalAlpha = Math.min(.85, v);
+        cx.fillRect(x, y, CW, CH);
+      }
+    }
+    // самые яркие клетки слегка краснеют — акцент Zorko
+    cx.fillStyle = '#ff4a4a';
+    for (let k = 0; k < hot.length; k += 3) {
+      cx.globalAlpha = Math.min(.5, (hot[k + 2] - .3) * 1.6);
+      cx.fillRect(hot[k], hot[k + 1], CW, CH);
+    }
+    cx.globalAlpha = 1;
+  }
+  try { size(); addEventListener('resize', size); requestAnimationFrame(frame); if (RM) frame(performance.now() + 99); } catch (e) {}
+  if (FINE) addEventListener('pointermove', (e) => { mx = e.clientX; my = e.clientY; }, { passive: true });
+  document.addEventListener('pointerleave', () => { mx = my = -9999; });
+
+  // Прелоадер-счётчик: до 90 сам, до 100 — когда программа ответила.
+  const pre = document.getElementById('pre'), num = pre.querySelector('.n');
+  let p = 0, ready = false, done = false;
+  const step = setInterval(() => {
+    p = Math.min(ready ? 100 : 90, p + (ready ? 12 : 2 + Math.random() * 7));
+    num.textContent = String(Math.floor(p)).padStart(3, '0');
+    pre.style.setProperty('--p', p / 100);
+    if (p >= 100 && !done) { done = true; clearInterval(step); setTimeout(open, 120); }
+  }, RM ? 10 : 40);
+  function open() {
+    document.body.classList.add('ld');
+    setTimeout(() => { document.querySelector('.hero h1').classList.add('in'); }, 250);
+    setTimeout(() => { pre.hidden = true; }, 1300);
+  }
+  window.zorkoReady = () => { ready = true; };
+  setTimeout(() => { ready = true; }, 2500); // если программа молчит, всё равно открываемся
+
+  // Заголовок по словам.
+  const h1 = document.querySelector('.hero h1');
+  const parts = [];
+  h1.childNodes.forEach((node) => {
+    const cls = node.nodeType === 1 ? node.className : '';
+    for (const w of node.textContent.split(/\s+/).filter(Boolean)) parts.push([w, cls]);
+  });
+  h1.replaceChildren();
+  parts.forEach(([w, cls], k) => {
+    const outer = document.createElement('span'); outer.className = 'wd';
+    const inner = document.createElement('span'); inner.textContent = w;
+    if (cls) inner.className = cls;
+    inner.style.transitionDelay = (k * .07) + 's';
+    outer.append(inner); h1.append(outer, ' ');
+  });
+
+  // Появление блоков при прокрутке.
+  const io = new IntersectionObserver((list) => {
+    for (const e of list) if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
+  }, { rootMargin: '0px 0px -8% 0px' });
+  document.querySelectorAll('[data-r]').forEach((n, k) => { n.style.setProperty('--dl', ((k % 4) * .06) + 's'); io.observe(n); });
+
+  // Шапка темнеет при прокрутке, фон приглушается под таблицей.
+  const head = document.querySelector('header'), veil = document.querySelector('.veil2');
+  const onScroll = () => {
+    head.classList.toggle('sc', scrollY > 40);
+    veil.style.setProperty('--vs', clamp((scrollY - innerHeight * .35) / (innerHeight * .9), 0, 1) * .75);
+  };
+  addEventListener('scroll', onScroll, { passive: true }); onScroll();
+
+  // Подсветка рамки панели у курсора и магнитные кнопки.
+  if (FINE && !RM) {
+    document.addEventListener('pointermove', (e) => {
+      const pnl = e.target.closest && e.target.closest('.panel');
+      if (!pnl) return;
+      const r = pnl.getBoundingClientRect();
+      pnl.style.setProperty('--mx', (e.clientX - r.left) + 'px'); pnl.style.setProperty('--my', (e.clientY - r.top) + 'px');
+    }, { passive: true });
+    document.querySelectorAll('.mag').forEach((b) => {
+      b.addEventListener('pointermove', (e) => {
+        if (b.disabled) return;
+        const r = b.getBoundingClientRect();
+        b.style.transform = `translate(${(e.clientX - r.left - r.width / 2) * .22}px,${(e.clientY - r.top - r.height / 2) * .3}px)`;
+      });
+      b.addEventListener('pointerleave', () => { b.style.transform = ''; });
+    });
+  }
+
+  // Счётчики в плитках: плавно докручиваются до нового числа.
+  const shown = {};
+  function count(id, to) {
+    const n = document.getElementById(id); if (!n) return;
+    const from = shown[id] || 0; shown[id] = to;
+    if (from === to) { n.textContent = to.toLocaleString('ru-RU'); return; }
+    const t1 = performance.now(), dur = RM ? 1 : 1400;
+    const go = (now) => {
+      const k = clamp((now - t1) / dur, 0, 1), e = 1 - Math.pow(1 - k, 4);
+      n.textContent = Math.round(from + (to - from) * e).toLocaleString('ru-RU');
+      if (k < 1) requestAnimationFrame(go);
+    };
+    requestAnimationFrame(go);
+  }
+  window.setTiles = (st, job) => {
+    const total = (st.none || 0) + (st.social || 0) + (st.site || 0) + (st.found || 0);
+    count('t-total', total); count('t-none', st.none || 0); count('t-social', st.social || 0);
+    count('t-found', st.found || 0); count('t-site', st.site || 0);
+    document.body.classList.toggle('busy', !!(job && job.running));
+    if (window.zorkoReady) window.zorkoReady();
+  };
+
+  // Вордмарк в подвале: на всю ширину, буквы поднимаются к курсору.
+  const wm = document.querySelector('.wm');
+  const fit = () => {
+    wm.style.fontSize = '100px'; wm.style.width = 'max-content';
+    const natural = wm.getBoundingClientRect().width; wm.style.width = '';
+    wm.style.fontSize = (100 * (wm.parentElement.clientWidth - 64) / natural) + 'px';
+  };
+  wm.replaceChildren(...'ZORKO'.split('').map((ch) => { const s = document.createElement('span'); s.textContent = ch; return s; }));
+  fit(); addEventListener('resize', fit); document.fonts && document.fonts.ready.then(fit);
+  if (FINE && !RM) {
+    addEventListener('pointermove', (e) => {
+      const r = wm.getBoundingClientRect();
+      if (e.clientY < r.top - 300 || e.clientY > r.bottom + 50) return;
+      for (const s of wm.children) {
+        const b = s.getBoundingClientRect(), d = Math.hypot(e.clientX - (b.left + b.width / 2), e.clientY - (b.top + b.height / 2));
+        const k = Math.max(0, 1 - d / (b.height * 1.1));
+        s.style.setProperty('--y', (-k * b.height * .14) + 'px'); s.classList.toggle('hot', k > .35);
+      }
+    }, { passive: true });
+  }
+})();
 </script>
 </body>
 </html>

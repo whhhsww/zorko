@@ -8,3 +8,6 @@ __pycache__/
 .venv/
 venv/
 .DS_Store
+zorko.db-wal
+zorko.db-shm
+backup/
