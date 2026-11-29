@@ -50,6 +50,10 @@ OVERPASS = [
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 ]
+# Свой сервер карт (VPS) — только данные Украины, обновляются каждый час.
+# Для городов Украины спрашиваем его первым; если молчит — обычные зеркала.
+OWN_OVERPASS = os.environ.get("ZORKO_OWN_OVERPASS", "https://77-216-151-204.sslip.io/api/interpreter")
+OWN_COUNTRIES = ("ua",)
 BUSY_CODES = (429, 502, 503, 504)  # «очередь полна»: сервер жив, спросим его же через несколько секунд
 OVERPASS_NEXT = [0]        # зеркало, которое ответило в прошлый раз: с него и начинаем
 MAX_CELLS = 400            # больше квадратов за один поиск не делаем
@@ -404,9 +408,29 @@ def overpass(filters, s, w, n, e, alive=lambda: True, attempts=None, timeout=120
             dead.add(index)  # не отвечает совсем или ответил ошибкой — в этом запросе не трогаем
 
 
-def ask_map(filters, box, alive, report, timeout, hedge, max_wait, note=None):
+def own_map(filters, box, timeout=90):
+    """Запрос к своему серверу карт. None — если он недоступен (тогда идём на зеркала)."""
+    s, w, n, e = box
+    parts = "".join("nwr%s(%.6f,%.6f,%.6f,%.6f);" % (f, s, w, n, e) for f in filters)
+    query = "[out:json][timeout:%d];(" % timeout + parts + ");out center tags;"
+    try:
+        raw = http_get(OWN_OVERPASS, data=urllib.parse.urlencode({"data": query}).encode("utf-8"),
+                       timeout=timeout + 15)
+        data = json.loads(raw.decode("utf-8"))
+        if "remark" in data and not data.get("elements"):
+            return None  # сервер ответил ошибкой (например, тайм-аут) — пусть решают зеркала
+        return data.get("elements", [])
+    except Exception:
+        return None
+
+
+def ask_map(filters, box, alive, report, timeout, hedge, max_wait, note=None, cc=""):
     """Серверы карт бесплатные и часто перегружены. Ждём очередь с нарастающей паузой
     и говорим человеку, что происходит, вместо того чтобы молча стоять."""
+    if OWN_OVERPASS and cc in OWN_COUNTRIES:
+        own = own_map(filters, box)
+        if own is not None:
+            return own
     started = time.time()
     attempt = 0
     last = None
@@ -1199,8 +1223,8 @@ def run_scan(token, cities, cat_keys, cell_km=0):
                 # Весь город одним запросом — самый лёгкий для серверов путь: ждём очередь подольше,
                 # прежде чем делить город на части (части — это больше запросов к тем же серверам).
                 max_wait=150 if depth == 0 else 120,
-                note=lambda text: setj(token, msg="%s: %s. Можно остановить." % (name, text)))
-            if not elements and depth == 0 and len(OVERPASS) > 1:
+                note=lambda text: setj(token, msg="%s: %s. Можно остановить." % (name, text)), cc=cc)
+            if not elements and depth == 0 and len(OVERPASS) > 1 and cc not in OWN_COUNTRIES:
                 # пусто на целый город подозрительно: спрашиваем другое зеркало
                 OVERPASS_NEXT[0] = (OVERPASS_NEXT[0] + 1) % len(OVERPASS)
                 try:

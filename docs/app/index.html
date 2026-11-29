@@ -379,6 +379,20 @@ const SOCIAL_HOSTS = ['instagram.com','facebook.com','fb.com','fb.me','t.me','te
   'taplink.cc','youtube.com','wa.me','ok.ru','pinterest.com','x.com','twitter.com','linkedin.com'];
 const MIRRORS = ['https://overpass-api.de/api/interpreter','https://lz4.overpass-api.de/api/interpreter','https://z.overpass-api.de/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter'];
+// Свой сервер карт (VPS): только Украина, обновляется каждый час. Для городов Украины — первым.
+const OWN = 'https://77-216-151-204.sslip.io/api/interpreter', OWN_CC = ['ua'];
+async function ownMap(filters, box, signal) {
+  const q = '[out:json][timeout:90];(' + filters.map((f) => 'nwr' + f + '(' + box.map((v) => v.toFixed(6)).join(',') + ');').join('') + ');out center tags;';
+  const ctl = new AbortController(), stop = () => ctl.abort(), timer = setTimeout(stop, 105000);
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    const r = await fetch(OWN, { method: 'POST', body: new URLSearchParams({ data: q }), signal: ctl.signal });
+    if (!r.ok) return null;
+    const j = await r.json();
+    if (j.remark && !(j.elements || []).length) return null;
+    return j.elements || [];
+  } catch (e) { return null; } finally { clearTimeout(timer); signal.removeEventListener('abort', stop); }
+}
 const BUSY = [429, 502, 503, 504];  // «очередь полна»: сервер жив, спросим его же через несколько секунд
 const NOMINATIM = 'https://nominatim.openstreetmap.org/search';
 const MAX_SPLITS = 3, PAGE_SIZE = 200, STORE = 'zorko-places', SETTINGS = 'zorko-settings';
@@ -521,6 +535,7 @@ function overpass(filters, box, signal, timeout = 120000, hedge = 15000, wait = 
 // Серверы карт бесплатные и часто перегружены: они отвечают «занят» или молчат.
 // Вместо того чтобы сдаться, ждём очередь с нарастающей паузой и показываем это.
 async function askMap(filters, box, signal, opts) {
+  if (OWN_CC.includes(opts.cc)) { const own = await ownMap(filters, box, signal); if (own) return own; }
   const started = Date.now(), deadline = started + opts.maxWait;
   let attempt = 0, last = null;
   while (!signal.aborted) {
@@ -661,7 +676,7 @@ async function scan(cities, cats) {
     for (const city of cities) {
       setProgress(0, 1, 'Ищу на карте: ' + city);
       const area = await geocode(city);
-      tasks.push({ name: area.name, box: area.box, depth: 0 });
+      tasks.push({ name: area.name, cc: area.cc, box: area.box, depth: 0 });
       await sleep(1200);  // правила бесплатного поиска городов: не чаще раза в секунду
     }
     for (let i = 0; i < tasks.length; i++) {
@@ -670,7 +685,7 @@ async function scan(cities, cats) {
       setProgress(i, tasks.length, t.name + ': участок ' + (i + 1) + ' из ' + tasks.length + '. Найдено: ' + found + ', новых: ' + added);
       try {
         const elements = await askMap(filters, t.box, signal, {
-          timeout: t.depth === 0 ? 120000 : 90000, hedge: t.depth === 0 ? 15000 : 8000,
+          cc: t.cc, timeout: t.depth === 0 ? 120000 : 90000, hedge: t.depth === 0 ? 15000 : 8000,
           // весь город одним запросом — самый лёгкий для серверов путь: ждём очередь подольше,
           // прежде чем делить город на части
           maxWait: t.depth === 0 ? 150000 : 120000,
@@ -687,7 +702,7 @@ async function scan(cities, cats) {
       } catch (err) {
         if (signal.aborted) break;
         if (t.depth < MAX_SPLITS && tasks.length < 100) {
-          for (const part of splitBox(t.box)) tasks.push({ name: t.name, box: part, depth: t.depth + 1 });
+          for (const part of splitBox(t.box)) tasks.push({ name: t.name, cc: t.cc, box: part, depth: t.depth + 1 });
           setProgress(i, tasks.length, t.name + ': участок великоват, делю на части');
         } else failed++;
         inRow++;
