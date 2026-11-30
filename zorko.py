@@ -2376,6 +2376,16 @@ a.mini{display:inline-block;border:1px solid var(--line2);border-radius:var(--r)
   transition:border-color .2s,color .2s,background-color .2s}
 a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rgba(var(--acc-rgb),.07)}
 .hdr-r{display:flex;align-items:center;gap:14px}
+.look{display:flex;align-items:center;gap:6px}
+[hidden]{display:none!important}
+.look select{min-height:36px;padding:6px 30px 6px 11px;font-size:13px}
+#snd{min-height:36px;width:40px;padding:0;display:grid;place-items:center}
+#snd .x{display:none}#snd.off .x{display:inline}#snd.off .w{display:none}#snd.off{color:var(--mute)}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+html[data-theme=storm]{--acc:#A8CCFF;--acc2:#5B95FF;--acc-rgb:150,195,255;--acc-ink:#06101f}
+html[data-theme=sakura]{--acc:#FFB0CA;--acc2:#FF6FA0;--acc-rgb:255,160,195;--acc-ink:#24060f}
+html[data-theme] .veil{background:linear-gradient(90deg,rgba(3,3,3,.72) 0,rgba(3,3,3,.5) 38%,rgba(3,3,3,.12) 75%,rgba(3,3,3,0) 100%)}
+@media (max-width:760px){html[data-theme] .veil{background:rgba(3,3,3,.35)}}
 #me{display:flex;align-items:center;gap:10px}#me button{min-height:36px;padding:6px 12px;font-size:13px}
 .tabs2 button{min-width:140px}
 /* телефон: таблица превращается в карточки, всё листается одной прокруткой страницы */
@@ -2451,6 +2461,9 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     Zorko
   </div>
   <div class="hdr-r"><div id="stats">Заведений в базе: 0</div>
+    <div class="look"><label class="vh" for="theme">Оформление</label>
+      <select id="theme"><option value="grid">Сетка</option><option value="storm">Гроза</option><option value="sakura">Сакура</option></select>
+      <button type="button" id="snd" hidden aria-pressed="true" title="Выключить звук дождя"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path class="w" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/><path class="x" d="m16 9 6 6m0-6-6 6"/></svg></button></div>
     <div id="me" hidden><span class="mono" id="me-login"></span><button type="button" id="logout-btn">Выйти</button></div></div>
 </header>
 
@@ -2965,6 +2978,7 @@ tick();
     W = innerWidth; H = innerHeight;
     cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
     cx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    if (typeof themeResize === 'function' && THEME !== 'grid') themeResize();
   }
   function hash(i, j) {
     let h = (i * 374761393 + j * 668265263) | 0;
@@ -2979,6 +2993,10 @@ tick();
   }
   function frame(now) {
     if (!RM) requestAnimationFrame(frame);
+    if (THEME !== 'grid') {  // гроза и сакура рисуются плавнее, 60 кадров
+      if (!document.hidden && now - last >= 15) { last = now; drawTheme(now); }
+      return;
+    }
     if (document.hidden || now - last < 33) return; // ~30 кадров в секунду хватает
     last = now;
     const busy = document.body.classList.contains('busy');
@@ -3012,6 +3030,255 @@ tick();
     }
     cx.globalAlpha = 1;
   }
+  // ---------- оформление на выбор: сетка, гроза, сакура ----------
+  let THEME = 'grid';
+  try { THEME = localStorage.getItem('zorko-theme') || 'grid'; } catch (e) {}
+  if (!['grid', 'storm', 'sakura'].includes(THEME)) THEME = 'grid';
+  let px = -9999, py = -9999, ppx = -9999, ppy = -9999, pAt = 0, lastT = 0;
+  const onPtr = (e) => { px = e.clientX; py = e.clientY; pAt = performance.now(); };
+  addEventListener('pointermove', onPtr, { passive: true });
+  addEventListener('pointerdown', onPtr, { passive: true });
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  function pnoise(x, y, P) {  // шум, повторяющийся по горизонтали через P клеток — туман без шва
+    const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+    const u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy), w = (i) => ((i % P) + P) % P;
+    const a = hash(w(ix), iy), b = hash(w(ix + 1), iy), c = hash(w(ix), iy + 1), d = hash(w(ix + 1), iy + 1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  }
+
+  // Гроза: ливень, молнии, туман, который расходится под курсором или пальцем.
+  let drops = [], bolt = null, flash = 0, nextBolt = 0, fogTex = null, fogCv = null, fogCx = null, clr = null, clrCx = null;
+  const FS = 6;  // туман считаем в 6 раз мельче экрана — это быстро и всё равно мягко
+  function newDrop(anywhere) {
+    const z = Math.random();
+    return { x: rnd(-120, W + 40), y: anywhere ? rnd(-H, H) : rnd(-160, -20), z, l: 9 + z * 24, v: 560 + z * 760 };
+  }
+  function makeRain() { drops = Array.from({ length: Math.round(Math.min(560, W * H / 2400)) }, () => newDrop(true)); }
+  function makeFog() {
+    if (!fogTex) {
+      const tw = 160, th = 90, g = (fogTex = document.createElement('canvas')).getContext('2d');
+      fogTex.width = tw; fogTex.height = th;
+      const img = g.createImageData(tw, th);
+      for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) {
+        const n = pnoise(x / 20, y / 20, 8) * .6 + pnoise(x / 8, y / 8, 20) * .3 + pnoise(x / 4, y / 4, 40) * .1;
+        const a = clamp((n - .28) / .55, 0, 1), k = (y * tw + x) * 4;
+        img.data[k] = 196; img.data[k + 1] = 206; img.data[k + 2] = 222; img.data[k + 3] = a * a * 255;
+      }
+      g.putImageData(img, 0, 0);
+    }
+    const fw = Math.ceil(W / FS), fh = Math.ceil(H / FS);
+    if (!fogCv) { fogCv = document.createElement('canvas'); fogCx = fogCv.getContext('2d'); clr = document.createElement('canvas'); clrCx = clr.getContext('2d'); }
+    if (fogCv.width !== fw || fogCv.height !== fh) { fogCv.width = clr.width = fw; fogCv.height = clr.height = fh; }
+  }
+  function makeBolt() {
+    const pts = [], branches = [];
+    let x = rnd(W * .25, W * .95), y = -10;
+    const end = rnd(H * .45, H * .85);
+    pts.push([x, y]);
+    while (y < end) {
+      y += rnd(14, 38); x += rnd(-34, 34); pts.push([x, y]);
+      if (Math.random() < .12 && branches.length < 4) {
+        const b = [[x, y]]; let bx = x, by = y, dir = Math.random() < .5 ? -1 : 1;
+        for (let k = 0, n = 3 + (Math.random() * 6 | 0); k < n; k++) { by += rnd(12, 30); bx += dir * rnd(6, 30); b.push([bx, by]); }
+        branches.push(b);
+      }
+    }
+    return { pts, branches, at: performance.now() };
+  }
+  function strokePath(pts) { cx.beginPath(); cx.moveTo(pts[0][0], pts[0][1]); for (let i = 1; i < pts.length; i++) cx.lineTo(pts[i][0], pts[i][1]); cx.stroke(); }
+  function drawStorm(now, dt) {
+    const busy = document.body.classList.contains('busy');
+    // небо
+    const sky = cx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#04060b'); sky.addColorStop(1, '#0b111b');
+    cx.globalAlpha = 1; cx.fillStyle = sky; cx.fillRect(0, 0, W, H);
+    // молния: вспышка неба + ветвистый разряд (если человек не просил убрать анимации)
+    if (!RM) {
+      if (!nextBolt) nextBolt = now + rnd(2500, 6000);
+      if (now > nextBolt) { bolt = makeBolt(); flash = 1; nextBolt = now + rnd(6000, 15000); thunder(); }
+      if (bolt && now - bolt.at > 110 && now - bolt.at < 140) flash = Math.max(flash, .65);  // второй, слабый проблеск
+    }
+    if (flash > 0) {
+      cx.fillStyle = 'rgba(175,195,255,' + (flash * .22) + ')'; cx.fillRect(0, 0, W, H);
+      flash = Math.max(0, flash - dt * 2.6);
+    }
+    if (bolt && now - bolt.at < 260) {
+      const a = 1 - (now - bolt.at) / 260;
+      cx.lineCap = 'round'; cx.lineJoin = 'round';
+      cx.strokeStyle = 'rgba(150,180,255,' + (a * .35) + ')'; cx.lineWidth = 7; strokePath(bolt.pts);
+      cx.lineWidth = 3; bolt.branches.forEach(strokePath);
+      cx.strokeStyle = 'rgba(240,246,255,' + a + ')'; cx.lineWidth = 1.6; strokePath(bolt.pts);
+      cx.lineWidth = .8; bolt.branches.forEach(strokePath);
+    }
+    // дождь
+    const wind = -.2, sp = busy ? 1.25 : 1;
+    cx.lineCap = 'butt';
+    for (const d of drops) {
+      d.y += d.v * dt * sp; d.x += d.v * dt * sp * wind;
+      if (d.y - d.l > H || d.x < -140) Object.assign(d, newDrop(false));
+      cx.strokeStyle = 'rgba(175,195,225,' + (.12 + d.z * .38 + flash * .3) + ')';
+      cx.lineWidth = .6 + d.z * .9;
+      cx.beginPath(); cx.moveTo(d.x, d.y); cx.lineTo(d.x - d.l * wind, d.y - d.l); cx.stroke();
+    }
+    // туман: медленно плывёт; где прошёл курсор или палец — расходится и потом снова затягивается
+    const fw = fogCv.width, fh = fogCv.height;
+    clrCx.globalCompositeOperation = 'destination-out';
+    clrCx.fillStyle = 'rgba(0,0,0,' + Math.min(1, dt * .22) + ')'; clrCx.fillRect(0, 0, fw, fh);
+    clrCx.globalCompositeOperation = 'source-over';
+    if (now - pAt < 160) {
+      const steps = ppx < -999 ? 1 : Math.max(1, Math.ceil(Math.hypot(px - ppx, py - ppy) / 18));
+      for (let k = 1; k <= steps; k++) {
+        const qx = (ppx < -999 ? px : ppx + (px - ppx) * k / steps) / FS, qy = (ppy < -999 ? py : ppy + (py - ppy) * k / steps) / FS;
+        const r = 150 / FS, g = clrCx.createRadialGradient(qx, qy, 0, qx, qy, r);
+        g.addColorStop(0, 'rgba(0,0,0,.55)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+        clrCx.fillStyle = g; clrCx.fillRect(qx - r, qy - r, r * 2, r * 2);
+      }
+      ppx = px; ppy = py;
+    } else { ppx = ppy = -9999; }
+    fogCx.globalCompositeOperation = 'source-over'; fogCx.clearRect(0, 0, fw, fh);
+    const t = now / 1000, o1 = (t * 2.2) % fw, o2 = (t * 1.1) % fw;
+    fogCx.globalAlpha = 1; fogCx.drawImage(fogTex, -o1, 0, fw, fh); fogCx.drawImage(fogTex, fw - o1, 0, fw, fh);
+    fogCx.globalAlpha = .55; fogCx.drawImage(fogTex, o2 - fw, fh * .25, fw, fh * .9); fogCx.drawImage(fogTex, o2, fh * .25, fw, fh * .9);
+    fogCx.globalAlpha = 1; fogCx.globalCompositeOperation = 'destination-out'; fogCx.drawImage(clr, 0, 0);
+    cx.globalAlpha = .5 + flash * .25; cx.drawImage(fogCv, 0, 0, W, H); cx.globalAlpha = 1;
+  }
+
+  // Звук дождя: шум, собранный прямо в браузере (без файлов). Тихий, выключается кнопкой.
+  let AC = null, rainGain = null, brownBuf = null, soundOn = true;
+  try { soundOn = localStorage.getItem('zorko-sound') !== 'off'; } catch (e) {}
+  function noiseBuf(kind) {
+    const len = AC.sampleRate * 3, b = AC.createBuffer(1, len, AC.sampleRate), d = b.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) {
+      const w = Math.random() * 2 - 1;
+      if (kind === 'brown') { last = (last + .02 * w) / 1.02; d[i] = last * 3.5; } else d[i] = w;
+    }
+    return b;
+  }
+  function audioInit() {
+    if (AC) return;
+    const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
+    AC = new C(); rainGain = AC.createGain(); rainGain.gain.value = 0; rainGain.connect(AC.destination);
+    brownBuf = noiseBuf('brown');
+    const hiss = AC.createBufferSource(); hiss.buffer = noiseBuf('white'); hiss.loop = true;
+    const hp = AC.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 450;
+    const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 5000;
+    const g1 = AC.createGain(); g1.gain.value = .45;
+    hiss.connect(hp); hp.connect(lp); lp.connect(g1); g1.connect(rainGain);
+    const body = AC.createBufferSource(); body.buffer = brownBuf; body.loop = true;
+    const lp2 = AC.createBiquadFilter(); lp2.type = 'lowpass'; lp2.frequency.value = 900;
+    const g2 = AC.createGain(); g2.gain.value = .55;
+    body.connect(lp2); lp2.connect(g2); g2.connect(rainGain);
+    hiss.start(); body.start();
+  }
+  function audioSync() {
+    const want = THEME === 'storm' && soundOn && !document.hidden;
+    if (want) audioInit();
+    if (!AC) return;
+    if (want && AC.state === 'suspended') AC.resume().catch(() => {});
+    rainGain.gain.setTargetAtTime(want ? .07 : 0, AC.currentTime, .7);
+  }
+  function thunder() {
+    if (!AC || THEME !== 'storm' || !soundOn || AC.state !== 'running') return;
+    const at = AC.currentTime + rnd(.5, 1.8);
+    const src = AC.createBufferSource(); src.buffer = brownBuf;
+    const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 170;
+    const g = AC.createGain(); g.gain.setValueAtTime(0, at);
+    g.gain.linearRampToValueAtTime(.22, at + .25); g.gain.exponentialRampToValueAtTime(.001, at + 3.2);
+    src.connect(lp); lp.connect(g); g.connect(AC.destination);
+    src.start(at, rnd(0, 1.5)); src.stop(at + 3.3);
+  }
+  addEventListener('pointerdown', audioSync, { passive: true });  // браузер разрешает звук только после касания
+  addEventListener('keydown', audioSync);
+  document.addEventListener('visibilitychange', audioSync);
+
+  // Сакура: бело-розовые лепестки кружатся и падают, от курсора разлетаются.
+  let petals = [], bokeh = [];
+  const PINK = ['#ffffff', '#fff1f5', '#ffe0ea', '#ffcadb', '#ffb3cb', '#ff9fbe'];
+  function newPetal(anywhere) {
+    const z = Math.random();
+    return { x: rnd(-40, W + 40), y: anywhere ? rnd(-H * .1, H) : rnd(-60, -15), z, s: 5 + z * 9,
+      vx: rnd(14, 38), vy: 26 + z * 46, rot: rnd(0, 6.28), vr: rnd(-1.6, 1.6), flip: rnd(0, 6.28), vf: rnd(1.2, 3.2),
+      sw: rnd(0, 6.28), c: PINK[(Math.random() * PINK.length) | 0], ex: 0, ey: 0 };
+  }
+  function makeSakura() {
+    petals = Array.from({ length: Math.round(Math.min(90, W * H / 15000)) }, () => newPetal(true));
+    bokeh = Array.from({ length: 9 }, () => ({ x: rnd(0, W), y: rnd(0, H), r: rnd(40, 140), v: rnd(4, 12), a: rnd(.025, .06) }));
+  }
+  function drawSakura(now, dt) {
+    const sky = cx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#0a0610'); sky.addColorStop(1, '#130a12');
+    cx.globalAlpha = 1; cx.fillStyle = sky; cx.fillRect(0, 0, W, H);
+    const glow = cx.createRadialGradient(W * .85, H * .05, 0, W * .85, H * .05, Math.max(W, H) * .7);
+    glow.addColorStop(0, 'rgba(255,150,190,.13)'); glow.addColorStop(1, 'rgba(255,150,190,0)');
+    cx.fillStyle = glow; cx.fillRect(0, 0, W, H);
+    for (const b of bokeh) {
+      b.y -= b.v * dt; if (b.y < -b.r) { b.y = H + b.r; b.x = rnd(0, W); }
+      const g = cx.createRadialGradient(b.x, b.y, 0, b.x, b.y, b.r);
+      g.addColorStop(0, 'rgba(255,190,215,' + b.a + ')'); g.addColorStop(1, 'rgba(255,190,215,0)');
+      cx.fillStyle = g; cx.fillRect(b.x - b.r, b.y - b.r, b.r * 2, b.r * 2);
+    }
+    const near = now - pAt < 1500;
+    for (const q of petals) {
+      q.sw += dt * 1.3; q.rot += q.vr * dt; q.flip += q.vf * dt;
+      if (near) {
+        const dx = q.x - px, dy = q.y - py, d2 = dx * dx + dy * dy;
+        if (d2 < 16000) { const d = Math.sqrt(d2) || 1, f = (1 - d / 126) * 900 * dt; q.ex += dx / d * f; q.ey += dy / d * f; }
+      }
+      q.ex *= Math.pow(.15, dt); q.ey *= Math.pow(.15, dt);
+      q.x += (q.vx + Math.sin(q.sw) * 30 + q.ex) * dt; q.y += (q.vy + q.ey) * dt;
+      if (q.y > H + 30 || q.x > W + 60) Object.assign(q, newPetal(false), q.x > W + 60 ? { x: rnd(-60, W * .6) } : {});
+      const s = q.s, sx2 = Math.cos(q.flip);
+      cx.save(); cx.translate(q.x, q.y); cx.rotate(q.rot); cx.scale(Math.abs(sx2) * .8 + .2, 1);
+      cx.globalAlpha = .55 + q.z * .4;
+      cx.fillStyle = q.c;
+      cx.beginPath();
+      cx.moveTo(0, s);
+      cx.bezierCurveTo(s * .95, s * .35, s * .75, -s * .75, s * .28, -s);
+      cx.lineTo(0, -s * .72);
+      cx.lineTo(-s * .28, -s);
+      cx.bezierCurveTo(-s * .75, -s * .75, -s * .95, s * .35, 0, s);
+      cx.fill();
+      cx.globalAlpha *= .35; cx.fillStyle = '#ff8fb3';
+      cx.beginPath(); cx.ellipse(0, s * .55, s * .16, s * .38, 0, 0, 6.28); cx.fill();
+      cx.restore();
+    }
+    cx.globalAlpha = 1;
+  }
+
+  function themeResize() {
+    if (THEME === 'storm') { makeRain(); makeFog(); }
+    if (THEME === 'sakura') makeSakura();
+  }
+  function drawTheme(now) {
+    const dt = Math.min(.05, lastT ? (now - lastT) / 1000 : .016); lastT = now;
+    if (THEME === 'storm') drawStorm(now, dt); else drawSakura(now, dt);
+  }
+  function setTheme(v) {
+    THEME = ['grid', 'storm', 'sakura'].includes(v) ? v : 'grid';
+    if (THEME === 'grid') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.dataset.theme = THEME;
+    try { localStorage.setItem('zorko-theme', THEME); } catch (e) {}
+    const sel = document.getElementById('theme'), snd = document.getElementById('snd');
+    if (sel) sel.value = THEME;
+    if (snd) snd.hidden = THEME !== 'storm';
+    lastT = 0; nextBolt = 0; flash = 0; bolt = null;
+    if (W) themeResize();
+    audioSync();
+    if (RM) requestAnimationFrame(frame);
+  }
+  function setSound(on) {
+    soundOn = on;
+    try { localStorage.setItem('zorko-sound', on ? 'on' : 'off'); } catch (e) {}
+    const b = document.getElementById('snd');
+    if (b) { b.setAttribute('aria-pressed', String(on)); b.title = on ? 'Выключить звук дождя' : 'Включить звук дождя'; b.classList.toggle('off', !on); }
+    audioSync();
+  }
+  document.getElementById('theme').addEventListener('change', (e) => setTheme(e.target.value));
+  document.getElementById('snd').addEventListener('click', () => setSound(!soundOn));
+  setSound(soundOn);
+  setTheme(THEME);
+
   try { size(); addEventListener('resize', size); requestAnimationFrame(frame); if (RM) frame(performance.now() + 99); } catch (e) {}
   if (FINE) addEventListener('pointermove', (e) => { mx = e.clientX; my = e.clientY; }, { passive: true });
   document.addEventListener('pointerleave', () => { mx = my = -9999; });
