@@ -259,6 +259,10 @@ COLUMNS = [
     ("ov_conf", "REAL DEFAULT 0"),  # уверенность Overture, что место существует: от 0.5 — «подтверждено»
     ("social_check", "TEXT DEFAULT ''"),  # {"telegram": "ok"/"dead"/"?"} — живы ли ссылки на соцсети
     ("social_at", "TEXT"),
+    ("osm_check", "INTEGER DEFAULT 0"),  # год последней проверки на месте по карте (check_date, survey:date)
+    ("mobile", "TEXT DEFAULT ''"),        # мобильный номер в виде 380XXXXXXXXX — только на него есть мессенджеры
+    ("phone_kind", "TEXT DEFAULT ''"),    # mobile / landline / bad / ''
+    ("alive", "REAL DEFAULT 0"),          # итоговая оценка «заведение работает», 0..1
     ("cat", "TEXT DEFAULT ''"),    # ниша: ключ из CATEGORIES (food, beauty ...)
 ]
 
@@ -359,7 +363,7 @@ OWN_COLS = ("status", "note", "hidden", "hidden_why")
 # Поля, которые нужны окну для списка: координаты, часы и служебное не гоняем — список в разы легче.
 LIST_FIELDS = ("id", "name", "kind", "address", "city", "phone", "email", "socials", "site", "site_state", "issues",
                "status", "note", "hidden", "hidden_why", "instagram", "chain", "score", "found_how", "found_at",
-               "checked_at", "searched_at", "map", "marked_at", "ov_conf", "social_check")
+               "checked_at", "searched_at", "map", "marked_at", "ov_conf", "social_check", "mobile", "phone_kind", "alive", "osm_check")
 
 
 def map_link(row):
@@ -372,7 +376,7 @@ CATEGORY_KEYS = {c[0] for c in CATEGORIES} | {"other"}
 # До заведения реально можно достучаться: есть телефон, почта или живая соцсеть кроме Facebook
 # (страница в Facebook — чаще всего заброшенная, последний пост лет пять назад).
 # И не все проверенные соцсети мёртвые при отсутствии телефона.
-REACHABLE_SQL = ("(coalesce(phone,'')<>'' OR coalesce(email,'')<>'' OR coalesce(instagram,'')<>'' "
+REACHABLE_SQL = ("((coalesce(phone,'')<>'' AND coalesce(phone_kind,'')<>'bad') OR coalesce(email,'')<>'' OR coalesce(instagram,'')<>'' "
                  "OR socials LIKE '%instagram%' OR socials LIKE '%telegram%' OR socials LIKE '%viber%' "
                  "OR socials LIKE '%whatsapp%' OR socials LIKE '%tiktok%' OR socials LIKE '%taplink%' "
                  "OR socials LIKE '%linktr.ee%')"
@@ -422,7 +426,7 @@ def list_filter(q, uid=0):
     level = {"2": .7, "1": .5}.get(q.get("fresh") or "")
     if level:
         for lst in (tab_conds, conds):
-            lst.append("coalesce(ov_conf,0)>=%.2f" % level)
+            lst.append("coalesce(alive,0)>=%.2f" % level)
             lst.append(REACHABLE_SQL)
     niches = [c for c in (q.get("cats") or "").split(",") if c in CATEGORY_KEYS]
     if q.get("cats") and q.get("cats") != "all":
@@ -1045,7 +1049,96 @@ def score_place(p):
         score -= 15  # написать некуда
     if p.get("chain"):
         score -= 40  # сетевым заведениям сайт делает головной офис
+    kind = p.get("phone_kind")
+    if kind == "mobile":
+        score += 8   # можно сразу в мессенджер
+    elif kind == "bad" and not (email or socials or p.get("instagram")):
+        score -= 25  # номер битый, а больше связаться не через что
+    if p.get("alive") is not None:
+        score += round((float(p.get("alive") or 0) - .5) * 30)  # живые выше, сомнительные ниже
     return max(0, min(100, score))
+
+
+# ---------- качество лида: телефон, «живость», приоритет ----------
+UA_MOBILE = {"39", "50", "63", "66", "67", "68", "73", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"}
+
+
+def phone_info(raw):
+    """-> (вид, мобильный 380XXXXXXXXX). Вид: mobile / landline / bad / '' (номера нет).
+    Мессенджеры (Telegram, Viber, WhatsApp) бывают только на мобильных."""
+    kinds, mobile = [], ""
+    for part in re.split(r"[;,]|\s{2,}", raw or ""):
+        d = re.sub(r"\D", "", part)
+        if not d:
+            continue
+        if d.startswith("380") and len(d) == 12:
+            nat = d[3:]
+        elif d.startswith("80") and len(d) == 11:
+            nat = d[2:]
+        elif d.startswith("0") and len(d) == 10:
+            nat = d[1:]
+        elif len(d) == 9:
+            nat = d
+        elif len(d) >= 11 and not d.startswith("38"):
+            kinds.append("foreign")  # иностранный номер — считаем рабочим, но без украинских правил
+            continue
+        else:
+            kinds.append("bad")
+            continue
+        if nat[:2] in UA_MOBILE:
+            kinds.append("mobile")
+            mobile = mobile or "380" + nat
+        elif nat[0] in "3456" or nat.startswith("80"):  # городские и бесплатные линии 0 800
+            kinds.append("landline")
+        else:
+            kinds.append("bad")
+    for k in ("mobile", "foreign", "landline", "bad"):
+        if k in kinds:
+            return ("landline" if k == "foreign" else k), mobile
+    return "", ""
+
+
+def alive_score(r):
+    """Насколько вероятно, что заведение сейчас работает (0..1): свежая база Overture,
+    недавняя проверка на месте по карте, живые Telegram/сайт, отметка «закрыто»."""
+    if r["hidden_why"] in ("закрылось", "закрыто (отметка)"):
+        return 0.0
+    a = float(r["ov_conf"] or 0)
+    year = int(r["osm_check"] or 0)
+    if year >= 2024:
+        a = max(a, .85)
+    elif year >= 2022:
+        a = max(a, .65)
+    try:
+        sc = json.loads(r["social_check"] or "{}")
+    except ValueError:
+        sc = {}
+    if any(v == "ok" for v in sc.values()):
+        a = max(a, .75) if a >= .3 else max(a, .6)
+    if sc and all(v == "dead" for v in sc.values() if v != "?") and any(v == "dead" for v in sc.values()):
+        a *= .5  # все проверенные соцсети удалены
+    return round(min(a, 1.0), 3)
+
+
+def rescore(con=None):
+    """Пересчитывает телефоны, «живость» и приоритет у всех заведений (быстро, ~1 с на 70 тыс.)."""
+    def work(c):
+        rows = c.execute("SELECT id, phone, email, socials, instagram, site_state, issues, address, chain, "
+                         "ov_conf, osm_check, social_check, hidden_why FROM places").fetchall()
+        upd = []
+        for r in rows:
+            kind, mobile = phone_info(r["phone"])
+            alive = alive_score(r)
+            p = dict(r, phone_kind=kind, mobile=mobile, alive=alive)
+            upd.append((kind, mobile, alive, score_place(p), r["id"]))
+        c.executemany("UPDATE places SET phone_kind=?, mobile=?, alive=?, score=? WHERE id=?", upd)
+        c.execute("CREATE INDEX IF NOT EXISTS places_alive ON places(alive)")
+    if con is not None:
+        work(con)
+    else:
+        with DB_LOCK, db() as c:
+            work(c)
+    bump()
 
 
 # Частые виды магазинов, которые иначе показывались бы по-английски.
@@ -1141,6 +1234,16 @@ def guess_cat(kind, place_id):
     return "shops" if raw else "other"  # всё прочее из карты попало в поиск через «магазины»
 
 
+def osm_check_year(tags):
+    """Год, когда участники карты в последний раз проверяли заведение на месте."""
+    best = 0
+    for key in ("check_date", "survey:date", "check_date:opening_hours", "survey_date", "source:date"):
+        m = re.match(r"^\s*((?:19|20)\d\d)", tags.get(key) or "")
+        if m:
+            best = max(best, int(m.group(1)))
+    return best
+
+
 def parse_element(el):
     tags = el.get("tags") or {}
     name = tags.get("name") or tags.get("name:ru") or tags.get("name:uk") or tags.get("name:en")
@@ -1180,12 +1283,13 @@ def parse_element(el):
         "instagram": instagram_handle(insta),
         "wikidata": qid if re.match(r"^Q\d+$", qid) else "",
         "cat": osm_cat(tags),
+        "osm_check": osm_check_year(tags),
     }
 
 
 def save_places(elements, city, cc):
     """Сохраняет найденное. Статусы, заметки и найденные сайты у известных заведений не трогает."""
-    added, touched = 0, []
+    added, touched, checks = 0, [], []
     now = datetime.datetime.now().isoformat(timespec="seconds")
     with DB_LOCK, db() as con:
         for el in elements:
@@ -1195,6 +1299,7 @@ def save_places(elements, city, cc):
             p["city"] = p["city"] or city
             p["cc"] = cc
             touched.append((city, p["cat"], p["id"]))
+            checks.append((p["osm_check"], p["id"]))
             old = con.execute("SELECT issues, website, found_site FROM places WHERE id=?", (p["id"],)).fetchone()
             if old is None:
                 # дубль: то же название в пределах 150 метров (точка и здание отмечены дважды)
@@ -1233,6 +1338,7 @@ def save_places(elements, city, cc):
         con.executemany("UPDATE places SET area=CASE WHEN coalesce(area,'')='' THEN ? ELSE area END, cat=? "
                         "WHERE id=?", touched)
         con.executemany("INSERT OR IGNORE INTO place_areas(place_id, area) VALUES(?, ?)", [(i, c) for c, _k, i in touched])
+        con.executemany("UPDATE places SET osm_check=? WHERE id=?", checks)
         con.executemany("UPDATE places SET hidden=0, hidden_why='' WHERE id=? AND hidden_why='закрылось'",
                         [(i,) for _c, _k, i in touched])
     bump()
@@ -2177,6 +2283,7 @@ def run_scan(token, cities, cat_keys, cell_km=0):
         setj(token, added=added)
     mark_chains()
     added = max(0, added - dedupe())
+    rescore()
     msg = "Готово. Новых заведений: %d" % added
     if ov_added or ov_more:
         msg += " (из Overture: %d, дополнено контактов: %d)" % (ov_added, ov_more)
@@ -2258,6 +2365,7 @@ def run_refresh(token):
         bump()
     mark_chains()
     dedupe()
+    rescore()
     with DB_LOCK, db() as con:
         con.execute("INSERT INTO settings(key, value) VALUES('last_refresh', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(time.time()),))
@@ -2407,7 +2515,7 @@ def check_socials(token, mine, deep):
     if batch:
         with DB_LOCK, db() as con:
             con.executemany("UPDATE places SET social_check=?, social_at=? WHERE id=?", batch)
-    bump()
+    rescore()
     return len(jobs), dead_total
 
 
@@ -3135,7 +3243,7 @@ class Handler(BaseHTTPRequestHandler):
                 place_id = str(data.get("id", ""))
                 with DB_LOCK, db() as con:
                     if data.get("closed"):
-                        con.execute("UPDATE places SET hidden=1, hidden_why='закрыто (отметка)' WHERE id=?", (place_id,))
+                        con.execute("UPDATE places SET hidden=1, hidden_why='закрыто (отметка)', alive=0 WHERE id=?", (place_id,))
                     else:
                         con.execute("UPDATE places SET hidden=0, hidden_why='' WHERE id=? AND hidden_why IN ('закрылось','закрыто (отметка)')", (place_id,))
                 bump()
@@ -3387,6 +3495,8 @@ a.mini{display:inline-block;border:1px solid var(--line2);border-radius:var(--r)
   transition:border-color .2s,color .2s,background-color .2s}
 a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rgba(var(--acc-rgb),.07)}
 .hdr-r{display:flex;align-items:center;gap:14px}
+.ph{margin-left:6px;font:10.5px var(--mono);letter-spacing:.04em;padding:1px 6px;border-radius:999px;border:1px solid var(--line2);color:var(--mute)}
+.ph-mobile{color:var(--good);border-color:rgba(111,211,154,.45)}.ph-bad{color:var(--bad);border-color:rgba(255,107,107,.45)}
 td button.warn{border-color:rgba(255,107,107,.4);color:var(--bad)}
 a.mini.dead{text-decoration:line-through;opacity:.5;border-style:dashed}
 a.mini.live:after{content:" ✓";color:var(--good)}
@@ -3915,8 +4025,11 @@ function linksFor(p) {
   }
   if (p.instagram) add('Instagram', 'https://instagram.com/' + p.instagram);
   else add('Instagram', 'https://www.google.com/search?q=' + encodeURIComponent('site:instagram.com ' + p.name + ' ' + (p.city || '')));
+  // мессенджеры — только на мобильный: на городской номер их не бывает
+  const m = p.mobile || '';
+  if (m) { add('Telegram', 'https://t.me/+' + m); add('Viber', 'viber://chat?number=%2B' + m); add('WhatsApp', 'https://wa.me/' + m); }
   const d = digitsOf(p.phone);
-  if (d.length >= 9) { add('Telegram', 'https://t.me/+' + d); add('Viber', 'viber://chat?number=%2B' + d); add('WhatsApp', 'https://wa.me/' + d); add('Позвонить', 'tel:+' + d); }
+  if (d.length >= 9 && p.phone_kind !== 'bad') add('Позвонить', 'tel:+' + (d.length === 10 && d[0] === '0' ? '38' + d : d));
   if (p.email) add('Почта', 'mailto:' + p.email);
   return out;
 }
@@ -3963,7 +4076,9 @@ function render() {
     const note = el('input', { value: p.note || '', 'aria-label': 'Заметка: ' + p.name, placeholder: 'заметка', onchange: (e) => { p.note = e.target.value; save(p); } });
     const contacts = el('td', { 'data-l': 'Контакты' });
     const soc = String(p.socials || '').split(';').map((x) => x.trim()).filter((x) => x && !/^(facebook|fb[.:]|www[.]fb)/i.test(x)).join('; ');
-    for (const c of [p.phone, p.email, soc]) if (c) contacts.append(el('div', { text: c }));
+    if (p.phone) contacts.append(el('div', null, el('span', { text: p.phone }),
+      p.phone_kind ? el('span', { class: 'ph ph-' + p.phone_kind, text: { mobile: 'моб.', landline: 'городской', bad: 'неверный номер' }[p.phone_kind] || '' }) : null));
+    for (const c of [p.email, soc]) if (c) contacts.append(el('div', { text: c }));
     if (!contacts.childNodes.length) contacts.append(el('span', { class: 'muted', text: 'контактов на карте нет' }));
     const links = linkRow(p);
     if (links) contacts.append(links);
@@ -3979,8 +4094,8 @@ function render() {
         el('div', { class: 'muted', text: [p.kind, p.address, p.city].filter(Boolean).join(' · ') }),
         p.chain ? el('span', { class: 'tag', text: 'сеть' }) : null,
         isClosed(p) ? el('span', { class: 'tag bad', text: p.hidden_why === 'закрылось' ? 'закрылось' : 'отмечено: закрыто' }) : null,
-        !isClosed(p) && (p.ov_conf || 0) < .7 ? el('span', { class: 'tag', title: 'Надёжность по свежей базе Overture: насколько вероятно, что заведение работает',
-          text: (p.ov_conf || 0) < .05 ? 'не подтверждено' : 'надёжность ' + Math.round(p.ov_conf * 100) + '%' }) : null,
+        !isClosed(p) ? el('span', { class: 'tag ' + ((p.alive || 0) >= .7 ? 'ok' : ''), title: 'Насколько вероятно, что заведение работает: свежая база Overture, проверка на месте по карте' + (p.osm_check ? ' (' + p.osm_check + ')' : '') + ', живые соцсети',
+          text: (p.alive || 0) < .05 ? 'не подтверждено' : 'работает ' + Math.round(p.alive * 100) + '%' }) : null,
         p.status !== 'new' && p.marked_at ? el('div', { class: 'muted', style: 'font-size:12px', text: 'в базе с ' + new Date(p.marked_at).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }) }) : null),
       contacts, siteCell(p), el('td', { 'data-l': 'Статус' }, sel), el('td', { 'data-l': 'Заметка' }, note),
       el('td', null, el('div', { style: 'display:flex;flex-direction:column;gap:6px;min-width:146px' },
@@ -5242,6 +5357,7 @@ def fill_cats():
 def main():
     init_db()
     fill_cats()
+    rescore()
     dedupe()
     try:
         server = ThreadingHTTPServer((HOST, PORT), Handler)
