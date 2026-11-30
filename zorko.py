@@ -258,6 +258,10 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, "
                     "login TEXT UNIQUE COLLATE NOCASE, pw TEXT, created TEXT)")
         con.execute("CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, uid INTEGER, expires REAL)")
+        have_u = {r["name"] for r in con.execute("PRAGMA table_info(users)")}
+        for col, decl in (("blocked", "INTEGER DEFAULT 0"), ("last_seen", "TEXT")):
+            if col not in have_u:
+                con.execute("ALTER TABLE users ADD COLUMN %s %s" % (col, decl))
         con.execute("CREATE TABLE IF NOT EXISTS marks(uid INTEGER, place_id TEXT, status TEXT DEFAULT 'new', "
                     "note TEXT DEFAULT '', hidden INTEGER DEFAULT 0, PRIMARY KEY(uid, place_id))")
         con.execute("CREATE INDEX IF NOT EXISTS marks_place ON marks(place_id)")
@@ -410,11 +414,35 @@ def login_user(login, password, ip):
     if too_many_fails(ip):
         raise ValueError("Слишком много попыток. Подождите 15 минут.")
     with db() as con:
-        row = con.execute("SELECT id, pw FROM users WHERE login=?", (login,)).fetchone()
+        row = con.execute("SELECT id, pw, blocked FROM users WHERE login=?", (login,)).fetchone()
     if not row or not check_pw(password, row["pw"]):
         LOGIN_FAILS.setdefault(ip, []).append(time.time())
         raise ValueError("Неверный логин или пароль.")
+    if row["blocked"]:
+        raise ValueError("Доступ к аккаунту закрыт владельцем Zorko.")
     return row["id"]
+
+
+SEEN = {}  # uid -> когда последний раз записали «был в сети» (пишем не чаще раза в 2 минуты)
+
+
+def users_list():
+    with db() as con:
+        rows = con.execute("""SELECT u.id, u.login, u.created, u.last_seen, coalesce(u.blocked, 0) AS blocked,
+            (SELECT COUNT(*) FROM marks m WHERE m.uid=u.id AND m.status<>'new') AS worked
+            FROM users u ORDER BY u.id""").fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_blocked(uid, block):
+    if uid == 1:
+        raise ValueError("Владельца заблокировать нельзя.")
+    with DB_LOCK, db() as con:
+        if not con.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
+            raise ValueError("Нет такого пользователя.")
+        con.execute("UPDATE users SET blocked=? WHERE id=?", (1 if block else 0, uid))
+        if block:
+            con.execute("DELETE FROM sessions WHERE uid=?", (uid,))  # сразу выкидываем из всех сессий
 
 
 def register_user(login, password, invite, ip):
@@ -2371,9 +2399,18 @@ class Handler(BaseHTTPRequestHandler):
         if not token:
             return None
         with db() as con:
-            row = con.execute("SELECT uid FROM sessions WHERE token=? AND expires>?",
+            row = con.execute("SELECT s.uid FROM sessions s JOIN users u ON u.id=s.uid "
+                              "WHERE s.token=? AND s.expires>? AND coalesce(u.blocked, 0)=0",
                               (token_key(token), time.time())).fetchone()
-        return row["uid"] if row else None
+        if not row:
+            return None
+        uid = row["uid"]
+        if time.time() - SEEN.get(uid, 0) > 120:
+            SEEN[uid] = time.time()
+            with DB_LOCK, db() as con:
+                con.execute("UPDATE users SET last_seen=? WHERE id=?",
+                            (datetime.datetime.now().isoformat(timespec="seconds"), uid))
+        return uid
 
     def do_GET(self):
         if not self.local_only():
@@ -2446,6 +2483,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(404, {"error": "Заведение не найдено."})
             else:
                 self.reply(200, draft_variants(p, get_settings(uid)))
+        elif url.path == "/api/users":
+            if not (AUTH and uid == 1):
+                self.reply(403, {"error": "Только для владельца."})
+            else:
+                self.reply(200, {"users": users_list()})
         elif url.path == "/api/export.csv":
             self.reply(200, export_csv(None, uid), "text/csv; charset=utf-8",
                        {"Content-Disposition": 'attachment; filename="zorko.csv"'})
@@ -2481,6 +2523,12 @@ class Handler(BaseHTTPRequestHandler):
                     con.execute("DELETE FROM sessions WHERE token=?", (token_key(self.session_token()),))
                 self.reply(200, {"ok": True},
                            extra={"Set-Cookie": "zs=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"})
+                return
+            if path == "/api/user-block":
+                if not (AUTH and uid == 1):
+                    raise ValueError("Только владелец может закрывать доступ.")
+                set_blocked(int(data.get("id") or 0), bool(data.get("block")))
+                self.reply(200, {"ok": True})
                 return
             if path == "/api/export":
                 filt = data.get("filters")
@@ -2700,6 +2748,21 @@ a.mini{display:inline-block;border:1px solid var(--line2);border-radius:var(--r)
   transition:border-color .2s,color .2s,background-color .2s}
 a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rgba(var(--acc-rgb),.07)}
 .hdr-r{display:flex;align-items:center;gap:14px}
+.users{padding:0}
+.users summary{list-style:none;display:flex;align-items:center;gap:12px;padding:16px 20px;cursor:pointer;user-select:none;min-height:56px}
+.users summary::-webkit-details-marker{display:none}
+.users summary b{font:600 18px var(--disp)}
+.users summary .muted{margin-left:4px}
+.users .chev{margin-left:auto;width:10px;height:10px;border-right:2px solid var(--mute);border-bottom:2px solid var(--mute);transform:rotate(45deg);transition:transform .3s var(--e2)}
+.users[open] .chev{transform:rotate(-135deg)}
+.ulist{display:flex;flex-direction:column;border-top:1px solid var(--line)}
+.urow{display:grid;grid-template-columns:minmax(120px,1fr) 2fr auto;gap:8px 16px;align-items:center;padding:12px 20px;border-bottom:1px solid var(--line)}
+.urow:last-child{border-bottom:0}
+.urow.off .u-who b{color:var(--mute);text-decoration:line-through}
+.u-who{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.u-who .tag{margin:0}
+.urow button{min-height:38px;font-size:13px}
+.urow button.warn{border-color:rgba(255,107,107,.45);color:var(--bad)}
+@media (max-width:760px){.urow{grid-template-columns:1fr auto}.u-meta{grid-column:1/-1;grid-row:2}.users summary{padding:14px}.urow{padding:12px 14px}}
 .look{display:flex;align-items:center;gap:6px}
 [hidden]{display:none!important}
 .look select{min-height:36px;padding:6px 30px 6px 11px;font-size:13px}
@@ -2855,6 +2918,13 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   <div class="muted" id="invite-line" style="margin-top:10px" hidden></div>
   <div class="muted" style="margin-top:10px">Текст собирается под каждое заведение отдельно: по его виду, городу и тому, что нашлось у его сайта.</div>
 </div>
+</section>
+
+<section aria-label="Пользователи" id="users-sec" hidden>
+<details class="panel users" id="users-box">
+  <summary><span class="mono">Пользователи</span><b id="users-n">0</b><span class="muted" id="users-sum"></span><i class="chev" aria-hidden="true"></i></summary>
+  <div id="users-list" class="ulist"></div>
+</details>
 </section>
 
 <section aria-label="Заведения" data-r>
@@ -3141,6 +3211,46 @@ async function loadPlaces(more) {
   render();
 }
 function reload() { loadPlaces(false).catch(showError); }
+// Пользователи (видит только владелец): свернуть/развернуть, закрыть или открыть доступ.
+function whenText(iso) {
+  if (!iso) return 'ещё не заходил';
+  const d = new Date(iso), mins = Math.round((Date.now() - d) / 60000);
+  if (mins < 3) return 'сейчас в сети';
+  if (mins < 60) return mins + ' мин назад';
+  if (mins < 1440) return Math.round(mins / 60) + ' ч назад';
+  return d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
+}
+async function loadUsers() {
+  const j = await api('/api/users'), box = $('#users-list');
+  $('#users-n').textContent = j.users.length;
+  const online = j.users.filter((u) => !u.blocked && u.last_seen && Date.now() - new Date(u.last_seen) < 180000).length;
+  $('#users-sum').textContent = online ? 'в сети: ' + online : '';
+  box.replaceChildren();
+  for (const u of j.users) {
+    box.append(el('div', { class: 'urow' + (u.blocked ? ' off' : '') },
+      el('div', { class: 'u-who' },
+        el('b', { text: u.login }),
+        u.id === 1 ? el('span', { class: 'tag', text: 'владелец' }) : null,
+        u.blocked ? el('span', { class: 'tag bad', text: 'доступ закрыт' }) : null),
+      el('div', { class: 'muted u-meta', text: 'с ' + new Date(u.created).toLocaleDateString('ru-RU') + ' · ' + whenText(u.last_seen) + ' · в работе: ' + u.worked }),
+      u.id === 1 ? el('span') : el('button', { type: 'button', class: u.blocked ? '' : 'warn', text: u.blocked ? 'Открыть доступ' : 'Закрыть доступ',
+        onclick: () => act(async () => {
+          await api('/api/user-block', { id: u.id, block: !u.blocked });
+          toast(u.blocked ? 'Доступ для ' + u.login + ' открыт' : 'Доступ для ' + u.login + ' закрыт');
+          await loadUsers();
+        }) })));
+  }
+}
+function initUsers() {
+  $('#users-sec').hidden = false;
+  const box = $('#users-box');
+  try { box.open = localStorage.getItem('zorko-users-open') === '1'; } catch (e) {}
+  box.addEventListener('toggle', () => {
+    try { localStorage.setItem('zorko-users-open', box.open ? '1' : '0'); } catch (e) {}
+    if (box.open) loadUsers().catch(showError);
+  });
+  loadUsers().catch(showError);
+}
 let textTimer = 0;
 function minutes(sec) { return sec < 90 ? 'меньше двух минут' : 'примерно ' + Math.round(sec / 60) + ' мин'; }
 function buildCats(list, saved) {
@@ -3161,6 +3271,7 @@ async function refresh() {
     ready = true; statuses = s.statuses; cats = s.categories; me = s.me;
     if (me) {
       $('#me').hidden = false; $('#me-login').textContent = me.login;
+      if (me.owner) initUsers();
       if (me.owner && me.invite) { $('#invite-line').hidden = false; $('#invite-line').textContent = 'Код приглашения для друзей: ' + me.invite; }
       $('#job-msg').textContent = 'Выберите категории, введите город и нажмите «Найти заведения».';
     }
