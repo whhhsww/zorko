@@ -12,6 +12,7 @@
      по Wikidata и подбором домена из названия;
   3. найденный сайт проверяет и показывает его проблемы.
 """
+import base64
 import csv
 import datetime
 import difflib
@@ -259,7 +260,10 @@ def init_db():
                     "login TEXT UNIQUE COLLATE NOCASE, pw TEXT, created TEXT)")
         con.execute("CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, uid INTEGER, expires REAL)")
         have_u = {r["name"] for r in con.execute("PRAGMA table_info(users)")}
-        for col, decl in (("blocked", "INTEGER DEFAULT 0"), ("last_seen", "TEXT")):
+        for col, decl in (("blocked", "INTEGER DEFAULT 0"), ("last_seen", "TEXT"), ("name", "TEXT DEFAULT ''"),
+                          ("color", "TEXT DEFAULT ''"), ("status", "TEXT DEFAULT 'online'"),
+                          ("status_text", "TEXT DEFAULT ''"), ("bio", "TEXT DEFAULT ''"), ("avatar", "BLOB"),
+                          ("avatar_type", "TEXT DEFAULT ''"), ("avatar_v", "INTEGER DEFAULT 0")):
             if col not in have_u:
                 con.execute("ALTER TABLE users ADD COLUMN %s %s" % (col, decl))
         con.execute("CREATE TABLE IF NOT EXISTS marks(uid INTEGER, place_id TEXT, status TEXT DEFAULT 'new', "
@@ -432,6 +436,85 @@ def users_list():
             (SELECT COUNT(*) FROM marks m WHERE m.uid=u.id AND m.status<>'new') AS worked
             FROM users u ORDER BY u.id""").fetchall()
     return [dict(r) for r in rows]
+
+
+# ---------- профили, как в Discord ----------
+STATUSES_ME = ("online", "idle", "dnd", "invisible")
+
+
+def presence(row):
+    """Что видят другие: online / idle / dnd / offline. Невидимка для других — не в сети."""
+    seen = row["last_seen"]
+    if not seen:
+        return "offline"
+    try:
+        age = time.time() - datetime.datetime.fromisoformat(seen).timestamp()
+    except ValueError:
+        return "offline"
+    st = row["status"] or "online"
+    if st == "invisible" or age > 300:
+        return "offline"
+    return st if st in ("idle", "dnd") else "online"
+
+
+def members_list(viewer):
+    with db() as con:
+        rows = con.execute("""SELECT u.id, u.login, u.name, u.color, u.status, u.status_text, u.bio, u.created,
+            u.last_seen, coalesce(u.blocked, 0) AS blocked, u.avatar_type, u.avatar_v,
+            (SELECT COUNT(*) FROM marks m WHERE m.uid=u.id AND m.status<>'new') AS worked
+            FROM users u ORDER BY u.id""").fetchall()
+    out = []
+    for r in rows:
+        if r["blocked"] and viewer != 1:
+            continue  # закрытых видит только владелец
+        st = presence(r)
+        if r["id"] == viewer and (r["status"] or "online") == "invisible":
+            st = "invisible"
+        out.append({"id": r["id"], "login": r["login"], "name": r["name"] or r["login"], "color": r["color"] or "",
+                    "status": st, "status_text": r["status_text"] or "", "bio": r["bio"] or "",
+                    "created": r["created"], "worked": r["worked"], "me": r["id"] == viewer,
+                    "owner": r["id"] == 1, "blocked": bool(r["blocked"]),
+                    "my_status": (r["status"] or "online") if r["id"] == viewer else "",
+                    "avatar": ("/api/avatar?id=%d&v=%d" % (r["id"], r["avatar_v"] or 0)) if r["avatar_type"] else ""})
+    rank = {"online": 0, "dnd": 1, "idle": 2, "invisible": 3, "offline": 4}
+    out.sort(key=lambda u: (rank.get(u["status"], 5), u["name"].lower()))
+    return out
+
+
+def save_profile(uid, d):
+    upd = {}
+    if "name" in d:
+        upd["name"] = re.sub(r"\s+", " ", str(d["name"])).strip()[:32]
+    if "color" in d:
+        color = str(d["color"] or "")
+        if color and not re.match(r"^#[0-9a-fA-F]{6}$", color):
+            raise ValueError("Цвет: нужен формат #RRGGBB.")
+        upd["color"] = color
+    if "status" in d:
+        if d["status"] not in STATUSES_ME:
+            raise ValueError("Неизвестный статус.")
+        upd["status"] = d["status"]
+    if "status_text" in d:
+        upd["status_text"] = str(d["status_text"]).strip()[:80]
+    if "bio" in d:
+        upd["bio"] = str(d["bio"]).strip()[:300]
+    if "avatar" in d and d["avatar"] is not None:
+        if not d["avatar"]:
+            upd.update(avatar=None, avatar_type="", avatar_v=int(time.time()))
+        else:
+            m = re.match(r"^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$", str(d["avatar"]))
+            if not m:
+                raise ValueError("Аватар: нужна картинка PNG, JPEG или WebP.")
+            raw = base64.b64decode(m.group(2))
+            ok = (raw[:8] == b"\x89PNG\r\n\x1a\n" or raw[:3] == b"\xff\xd8\xff" or
+                  (raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"))
+            if not ok or len(raw) > 200000:
+                raise ValueError("Аватар не подошёл: нужна картинка до 200 КБ.")
+            upd.update(avatar=raw, avatar_type="image/" + m.group(1), avatar_v=int(time.time()))
+    if upd:
+        with DB_LOCK, db() as con:
+            con.execute("UPDATE users SET " + ", ".join(k + "=?" for k in upd) + " WHERE id=?",
+                        list(upd.values()) + [uid])
 
 
 def set_blocked(uid, block):
@@ -2367,7 +2450,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if "Cache-Control" not in (extra or {}):
+            self.send_header("Cache-Control", "no-store")
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -2444,7 +2528,7 @@ class Handler(BaseHTTPRequestHandler):
                 with db() as con:
                     row = con.execute("SELECT login FROM users WHERE id=?", (uid,)).fetchone()
                 me = {"login": row["login"] if row else "", "owner": uid == 1,
-                      "invite": global_setting("invite") if uid == 1 else ""}
+                      "invite": global_setting("invite") if uid == 1 else "", "id": uid}
             self.reply(200, {"job": job, "rev": REV[0], "stats": stats, "settings": get_settings(uid), "me": me,
                              "categories": [[c[0], c[1]] for c in CATEGORIES], "statuses": STATUSES})
         elif url.path == "/api/places":
@@ -2483,6 +2567,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(404, {"error": "Заведение не найдено."})
             else:
                 self.reply(200, draft_variants(p, get_settings(uid)))
+        elif url.path == "/api/members":
+            self.reply(200, {"members": members_list(uid) if AUTH else []})
+        elif url.path == "/api/avatar":
+            try:
+                aid = int(query.get("id", ["0"])[0])
+            except ValueError:
+                aid = 0
+            with db() as con:
+                row = con.execute("SELECT avatar, avatar_type FROM users WHERE id=?", (aid,)).fetchone()
+            if not row or not row["avatar"] or row["avatar_type"] not in ("image/png", "image/jpeg", "image/webp"):
+                self.reply(404, {"error": "нет аватара"})
+            else:
+                self.reply(200, bytes(row["avatar"]), row["avatar_type"],
+                           {"Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"})
         elif url.path == "/api/users":
             if not (AUTH and uid == 1):
                 self.reply(403, {"error": "Только для владельца."})
@@ -2523,6 +2621,12 @@ class Handler(BaseHTTPRequestHandler):
                     con.execute("DELETE FROM sessions WHERE token=?", (token_key(self.session_token()),))
                 self.reply(200, {"ok": True},
                            extra={"Set-Cookie": "zs=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"})
+                return
+            if path == "/api/profile":
+                if not AUTH:
+                    raise ValueError("Профиль есть только в версии на сервере.")
+                save_profile(uid, data)
+                self.reply(200, {"ok": True})
                 return
             if path == "/api/user-block":
                 if not (AUTH and uid == 1):
@@ -2748,6 +2852,70 @@ a.mini{display:inline-block;border:1px solid var(--line2);border-radius:var(--r)
   transition:border-color .2s,color .2s,background-color .2s}
 a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rgba(var(--acc-rgb),.07)}
 .hdr-r{display:flex;align-items:center;gap:14px}
+/* участники и профиль */
+.dock{position:fixed;left:16px;bottom:16px;z-index:40;width:270px;display:flex;flex-direction:column;gap:8px}
+.dock-list,.dock-me{background:rgba(17,18,20,.97);border:1px solid var(--line2);border-radius:12px;box-shadow:0 18px 50px -12px rgba(0,0,0,.8)}
+.dock-h{display:flex;align-items:baseline;gap:8px;padding:12px 14px 6px}.dock-h b{font:600 15px var(--disp)}
+.dock-ul{display:flex;flex-direction:column;max-height:min(52vh,460px);overflow:auto;padding:4px 6px 8px}
+.mem{display:flex;align-items:center;gap:10px;border:0;background:none;padding:7px 8px;border-radius:8px;min-height:48px;text-align:left;width:100%}
+.mem:hover{background:rgba(255,255,255,.05)}.mem.off{opacity:.55}.mem.blk b{text-decoration:line-through}
+.mem-t{display:flex;flex-direction:column;min-width:0}.mem-t b{font-size:14px;font-weight:600}
+.mem-t span{font-size:12px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}
+.dock-me{display:flex;align-items:center;gap:4px;padding:6px}
+.dock-tg{flex:1;display:flex;align-items:center;gap:10px;border:0;background:none;padding:4px 6px;min-height:46px;text-align:left;border-radius:8px;min-width:0}
+.dock-tg:hover{background:rgba(255,255,255,.05)}
+.dock-who{display:flex;flex-direction:column;min-width:0;flex:1}.dock-who b{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#me-stat{font-size:12px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dock .chev{width:8px;height:8px;border-right:2px solid var(--mute);border-bottom:2px solid var(--mute);transform:rotate(-135deg);margin:0 6px;transition:transform .3s var(--e2)}
+.dock.open .chev{transform:rotate(45deg)}
+.gear{min-height:40px;width:40px;padding:0;display:grid;place-items:center;border:0;background:none;color:var(--ink2)}
+.gear:hover{background:rgba(255,255,255,.06);color:var(--ink)}
+.av{position:relative;flex:none;display:inline-grid;place-items:center;border-radius:50%;color:#fff;font-weight:700;font-family:var(--disp)}
+.av img{width:100%;height:100%;border-radius:50%;object-fit:cover}
+.av>span{line-height:1}
+.dot{position:absolute;right:-2px;bottom:-2px;width:34%;height:34%;min-width:10px;min-height:10px;border-radius:50%;border:3px solid #111214;box-sizing:content-box;background:#80848e}
+.card-st .dot,.seg .dot{position:static;display:inline-block;width:10px;height:10px;border:0;min-width:0;min-height:0}
+.s-online{background:#23a55a}.s-idle{background:#f0b232}.s-dnd{background:#f23f43}.s-offline,.s-invisible{background:#80848e}
+.pcard{position:fixed;left:298px;bottom:16px;z-index:45;width:320px}
+.card-p{background:#111214;border:1px solid var(--line2);border-radius:14px;overflow:hidden;box-shadow:0 24px 70px -14px rgba(0,0,0,.9)}
+.card-ban{height:92px}
+.card-head{padding:0 16px;margin-top:-40px}.card-head .av{border:6px solid #111214}
+.card-head .dot{border-color:#111214}
+.card-b{padding:8px 16px 16px;display:flex;flex-direction:column;gap:6px}
+.card-name{font:700 20px var(--disp);letter-spacing:-.01em}
+.card-st{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--ink2)}
+.card-sec{border-top:1px solid var(--line);padding-top:10px;margin-top:4px;display:flex;flex-direction:column;gap:4px;font-size:14px}
+.card-bio{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink2)}
+.card-act{padding:0 16px 16px}.card-act button{width:100%}
+.card-act button.warn{border-color:rgba(255,107,107,.45);color:var(--bad)}
+#prof-dlg{width:min(760px,96vw)}
+.prof-grid{display:grid;grid-template-columns:1.2fr 1fr;gap:20px;align-items:start}
+.prof-form{display:flex;flex-direction:column;gap:14px}
+.prof-form textarea{resize:vertical;min-height:70px}
+.lbl{display:block;margin-bottom:6px}
+.file-btn{flex-direction:row;align-items:center;justify-content:center;min-height:44px;padding:0 14px;border:1px solid var(--line2);border-radius:var(--r);cursor:pointer;font:14px var(--font);letter-spacing:0;text-transform:none;color:var(--ink)}
+.file-btn:hover{border-color:rgba(255,255,255,.3);background:rgba(255,255,255,.04)}
+.swatches{display:flex;flex-wrap:wrap;gap:8px}
+.sw{width:34px;height:34px;min-height:0;padding:0;border-radius:50%;border:2px solid transparent;cursor:pointer}
+.sw.on{border-color:#fff;box-shadow:0 0 0 2px rgba(255,255,255,.25)}
+.sw-pick{display:grid;place-items:center;border:2px dashed var(--line2);background:conic-gradient(red,yellow,lime,cyan,blue,magenta,red);overflow:hidden;position:relative}
+.sw-pick input{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%;height:100%;min-height:0;padding:0;border:0}
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.seg button{display:flex;align-items:center;gap:8px;justify-content:flex-start;min-height:40px;font-size:13px}
+.seg button[aria-checked=true]{border-color:rgba(var(--acc-rgb),.7);background:rgba(var(--acc-rgb),.1)}
+.prof-prev .card-p{box-shadow:none}
+@media (max-width:760px){
+  main{padding-bottom:96px}
+  .dock{width:auto}
+  .dock:not(.open) .dock-who,.dock:not(.open) .chev,.dock:not(.open) .gear{display:none}
+  .dock:not(.open) .dock-me{border-radius:50%;padding:5px}
+  .dock:not(.open) .dock-tg{padding:2px;min-height:0}
+  .dock.open{right:16px}
+  .pcard{left:16px;right:16px;width:auto;bottom:86px}
+  .prof-grid{grid-template-columns:1fr}
+  .prof-prev{order:-1}
+}
+
 .users{padding:0}
 .users summary{list-style:none;display:flex;align-items:center;gap:12px;padding:16px 20px;cursor:pointer;user-select:none;min-height:56px}
 .users summary::-webkit-details-marker{display:none}
@@ -3012,6 +3180,47 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 </dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 
+<aside id="dock" class="dock" hidden aria-label="Участники">
+  <div class="dock-list" id="dock-list-wrap" hidden>
+    <div class="dock-h"><span class="mono">Участники</span><b id="dock-n">0</b><span class="muted" id="dock-on"></span></div>
+    <div id="dock-list" class="dock-ul" role="list"></div>
+  </div>
+  <div class="dock-me">
+    <button type="button" id="dock-toggle" class="dock-tg" aria-expanded="false" aria-controls="dock-list-wrap" title="Участники">
+      <span id="me-av"></span>
+      <span class="dock-who"><b id="me-name"></b><span id="me-stat"></span></span>
+      <i class="chev" aria-hidden="true"></i>
+    </button>
+    <button type="button" id="prof-btn" class="gear" title="Мой профиль" aria-label="Мой профиль"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+  </div>
+</aside>
+<div id="pcard" class="pcard" hidden role="dialog" aria-label="Профиль"></div>
+
+<dialog id="prof-dlg" aria-labelledby="prof-h">
+  <h3 id="prof-h" style="margin:0 0 4px">Мой профиль</h3>
+  <div class="muted" style="margin-bottom:16px">Так тебя видят другие участники Zorko.</div>
+  <div class="prof-grid">
+    <div class="prof-form">
+      <div class="row" style="align-items:center">
+        <span id="pe-av"></span>
+        <label class="file-btn"><input type="file" id="pe-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>Загрузить аватар</label>
+        <button type="button" id="pe-noav">Убрать</button>
+      </div>
+      <label>Отображаемое имя<input id="pe-name" maxlength="32" autocomplete="nickname"></label>
+      <div><span class="lbl mono">Цвет баннера</span><div class="swatches" id="pe-colors"></div></div>
+      <div><span class="lbl mono">Статус</span><div class="seg" id="pe-status" role="radiogroup"></div></div>
+      <label>Свой статус<input id="pe-st" maxlength="80" placeholder="Например: ищу кофейни во Львове 🔍"></label>
+      <label>О себе<textarea id="pe-bio" maxlength="300" rows="3" placeholder="Пара слов о себе"></textarea></label>
+      <div class="muted" id="pe-msg" role="alert"></div>
+    </div>
+    <div class="prof-prev"><span class="lbl mono">Превью</span><div id="pe-preview"></div></div>
+  </div>
+  <div class="row" style="justify-content:flex-end;margin-top:16px">
+    <button type="button" id="pe-cancel">Отмена</button>
+    <button type="button" id="pe-save" class="main">Сохранить</button>
+  </div>
+</dialog>
+
 <script>
 const $ = (s) => document.querySelector(s);
 const PAGE_SIZE = 200;
@@ -3211,6 +3420,131 @@ async function loadPlaces(more) {
   render();
 }
 function reload() { loadPlaces(false).catch(showError); }
+// ---------- участники и профиль (как в Discord) ----------
+const ST_LABEL = { online: 'В сети', idle: 'Не на месте', dnd: 'Не беспокоить', invisible: 'Невидимка', offline: 'Не в сети' };
+const COLORS = ['#5865F2', '#FF8F8F', '#3BA55C', '#FAA61A', '#EB459E', '#00B0F4', '#9B59B6', '#2B2D31'];
+let members = [], meU = null;
+function avatarEl(u, size, withDot) {
+  const box = el('span', { class: 'av', style: 'width:' + size + 'px;height:' + size + 'px;font-size:' + Math.round(size * .42) + 'px;background:' + (u.color || '#3a3c43') });
+  if (u.avatar) box.append(el('img', { src: u.avatar, alt: '', loading: 'lazy' }));
+  else box.append(el('span', { text: (u.name || u.login || '?').trim().slice(0, 1).toUpperCase() }));
+  if (withDot) box.append(el('i', { class: 'dot s-' + u.status, title: ST_LABEL[u.status] || '' }));
+  return box;
+}
+function cardEl(u) {
+  const card = el('div', { class: 'card-p' });
+  card.append(el('div', { class: 'card-ban', style: 'background:' + (u.color || '#2b2d31') }));
+  const head = el('div', { class: 'card-head' }, avatarEl(u, 76, true));
+  card.append(head);
+  const body = el('div', { class: 'card-b' },
+    el('div', { class: 'card-name', text: u.name || u.login }),
+    el('div', { class: 'muted', text: '@' + u.login + (u.owner ? ' · владелец' : '') }));
+  body.append(el('div', { class: 'card-st' }, el('i', { class: 'dot s-' + u.status }), el('span', { text: u.status_text || ST_LABEL[u.status] || '' })));
+  if (u.bio) body.append(el('div', { class: 'card-sec' }, el('div', { class: 'mono', text: 'О себе' }), el('div', { class: 'card-bio', text: u.bio })));
+  body.append(el('div', { class: 'card-sec' }, el('div', { class: 'mono', text: 'В Zorko' }),
+    el('div', { text: 'с ' + new Date(u.created || Date.now()).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' }) + (u.worked != null ? ' · в работе: ' + u.worked : '') })));
+  card.append(body);
+  return card;
+}
+function renderDock() {
+  meU = members.find((u) => u.me) || meU;
+  if (meU) {
+    $('#me-av').replaceChildren(avatarEl(meU, 34, true));
+    $('#me-name').textContent = meU.name;
+    $('#me-stat').textContent = meU.status_text || ST_LABEL[meU.status];
+  }
+  const vis = members.filter((u) => !u.blocked || (me && me.owner));
+  $('#dock-n').textContent = vis.length;
+  const on = vis.filter((u) => u.status !== 'offline' && u.status !== 'invisible').length;
+  $('#dock-on').textContent = on ? 'в сети: ' + on : '';
+  const list = $('#dock-list');
+  list.replaceChildren();
+  for (const u of vis) {
+    list.append(el('button', { type: 'button', role: 'listitem', class: 'mem' + (u.status === 'offline' ? ' off' : '') + (u.blocked ? ' blk' : ''),
+      onclick: (e) => { e.stopPropagation(); showCard(u); } },
+      avatarEl(u, 32, true),
+      el('span', { class: 'mem-t' }, el('b', { text: u.name }), el('span', { text: u.blocked ? 'доступ закрыт' : (u.status_text || ST_LABEL[u.status]) }))));
+  }
+}
+async function loadMembers() {
+  if (!me) return;
+  try { const j = await api('/api/members'); members = j.members; renderDock(); } catch (e) {}
+}
+function showCard(u) {
+  const c = $('#pcard');
+  c.replaceChildren(cardEl(u));
+  if (me && me.owner && !u.owner) {
+    c.firstChild.append(el('div', { class: 'card-act' }, el('button', { type: 'button', class: u.blocked ? '' : 'warn', text: u.blocked ? 'Открыть доступ' : 'Закрыть доступ',
+      onclick: () => act(async () => { await api('/api/user-block', { id: u.id, block: !u.blocked }); toast(u.blocked ? 'Доступ открыт' : 'Доступ закрыт'); c.hidden = true; await loadMembers(); if ($('#users-box')) loadUsers().catch(() => {}); }) })));
+  }
+  if (u.me) c.firstChild.append(el('div', { class: 'card-act' }, el('button', { type: 'button', text: 'Изменить профиль', onclick: () => { c.hidden = true; openProfile(); } })));
+  c.hidden = false;
+}
+document.addEventListener('click', (e) => { if (!e.target.closest('#pcard')) $('#pcard').hidden = true; });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('#pcard').hidden = true; });
+function setDock(open) {
+  $('#dock-list-wrap').hidden = !open; $('#dock').classList.toggle('open', open);
+  $('#dock-toggle').setAttribute('aria-expanded', String(open));
+  try { localStorage.setItem('zorko-dock-open', open ? '1' : '0'); } catch (e) {}
+  if (open) loadMembers();
+}
+$('#dock-toggle').addEventListener('click', (e) => { e.stopPropagation(); setDock($('#dock-list-wrap').hidden); });
+$('#prof-btn').addEventListener('click', () => openProfile());
+
+// редактор профиля с живым превью
+let draft = null;
+function previewProfile() {
+  const u = Object.assign({}, meU || {}, draft, { status: draft.status === 'invisible' ? 'invisible' : draft.status });
+  $('#pe-preview').replaceChildren(cardEl(u));
+  $('#pe-av').replaceChildren(avatarEl(u, 56, false));
+  for (const b of $('#pe-status').children) b.setAttribute('aria-checked', String(b.dataset.v === draft.status));
+  for (const b of $('#pe-colors').children) if (b.dataset.c) b.classList.toggle('on', b.dataset.c.toLowerCase() === (draft.color || '').toLowerCase());
+}
+function openProfile() {
+  if (!meU) return;
+  draft = { name: meU.name, color: meU.color || COLORS[0], status: meU.my_status || 'online', status_text: meU.status_text, bio: meU.bio, avatar: meU.avatar, newAvatar: null };
+  $('#pe-name').value = draft.name; $('#pe-st').value = draft.status_text || ''; $('#pe-bio').value = draft.bio || ''; $('#pe-msg').textContent = '';
+  const sw = $('#pe-colors'); sw.replaceChildren();
+  for (const c of COLORS) sw.append(el('button', { type: 'button', class: 'sw', 'data-c': c, style: 'background:' + c, 'aria-label': 'Цвет ' + c, onclick: () => { draft.color = c; previewProfile(); } }));
+  const pick = el('input', { type: 'color', value: draft.color, 'aria-label': 'Свой цвет', oninput: (e) => { draft.color = e.target.value; previewProfile(); } });
+  sw.append(el('label', { class: 'sw sw-pick', title: 'Свой цвет' }, pick));
+  const seg = $('#pe-status'); seg.replaceChildren();
+  for (const v of ['online', 'idle', 'dnd', 'invisible']) seg.append(el('button', { type: 'button', role: 'radio', 'data-v': v, onclick: () => { draft.status = v; previewProfile(); } }, el('i', { class: 'dot s-' + v }), el('span', { text: ST_LABEL[v] })));
+  previewProfile();
+  $('#prof-dlg').showModal();
+}
+$('#pe-name').addEventListener('input', (e) => { draft.name = e.target.value.trim() || meU.login; previewProfile(); });
+$('#pe-st').addEventListener('input', (e) => { draft.status_text = e.target.value; previewProfile(); });
+$('#pe-bio').addEventListener('input', (e) => { draft.bio = e.target.value; previewProfile(); });
+$('#pe-noav').addEventListener('click', () => { draft.avatar = ''; draft.newAvatar = ''; previewProfile(); });
+$('#pe-file').addEventListener('change', async (e) => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  try {
+    const img = await createImageBitmap(f), side = Math.min(img.width, img.height), N = 192;
+    const cv = document.createElement('canvas'); cv.width = cv.height = N;
+    cv.getContext('2d').drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, N, N);
+    let url = cv.toDataURL('image/webp', .86);
+    if (!url.startsWith('data:image/webp')) url = cv.toDataURL('image/jpeg', .86);
+    draft.avatar = url; draft.newAvatar = url; previewProfile();
+  } catch (err) { $('#pe-msg').textContent = 'Эту картинку не получилось открыть.'; }
+});
+$('#pe-cancel').addEventListener('click', () => $('#prof-dlg').close());
+$('#pe-save').addEventListener('click', async () => {
+  const body = { name: $('#pe-name').value, color: draft.color, status: draft.status, status_text: $('#pe-st').value, bio: $('#pe-bio').value };
+  if (draft.newAvatar !== null) body.avatar = draft.newAvatar;
+  try { await api('/api/profile', body); $('#prof-dlg').close(); toast('Профиль сохранён'); await loadMembers(); }
+  catch (err) { $('#pe-msg').textContent = err.message; }
+});
+function initDock() {
+  $('#dock').hidden = false;
+  let open = false;
+  try { open = localStorage.getItem('zorko-dock-open') === '1'; } catch (e) {}
+  setDock(open);
+  loadMembers();
+  setInterval(() => { if (!document.hidden) loadMembers(); }, 20000);
+}
+
 // Пользователи (видит только владелец): свернуть/развернуть, закрыть или открыть доступ.
 function whenText(iso) {
   if (!iso) return 'ещё не заходил';
@@ -3272,6 +3606,7 @@ async function refresh() {
     if (me) {
       $('#me').hidden = false; $('#me-login').textContent = me.login;
       if (me.owner) initUsers();
+      initDock();
       if (me.owner && me.invite) { $('#invite-line').hidden = false; $('#invite-line').textContent = 'Код приглашения для друзей: ' + me.invite; }
       $('#job-msg').textContent = 'Выберите категории, введите город и нажмите «Найти заведения».';
     }
