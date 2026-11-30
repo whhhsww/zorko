@@ -13,6 +13,7 @@
   3. найденный сайт проверяет и показывает его проблемы.
 """
 import base64
+import concurrent.futures
 import csv
 import datetime
 import difflib
@@ -223,8 +224,18 @@ REV = [0]  # растёт при каждом изменении базы, чт�
 
 # ---------- база ----------
 
+class Con(sqlite3.Connection):
+    """Соединение, которое закрывается сразу после блока with. Обычное sqlite3 только
+    сохраняет изменения, а файл держит открытым — на долгих задачах кончались дескрипторы."""
+    def __exit__(self, kind, value, tb):
+        try:
+            return super().__exit__(kind, value, tb)
+        finally:
+            self.close()
+
+
 def db():
-    con = sqlite3.connect(DB_PATH, timeout=30)
+    con = sqlite3.connect(DB_PATH, timeout=30, factory=Con)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA synchronous=NORMAL")  # вместе с WAL: запись в разы быстрее и так же надёжно
     con.execute("PRAGMA cache_size=-32000")   # 32 МБ кэша на соединение
@@ -246,6 +257,8 @@ COLUMNS = [
     ("ov_id", "TEXT DEFAULT ''"),  # совпавшая запись из Overture Maps
     ("area", "TEXT DEFAULT ''"),   # город, в поиске которого нашлось заведение (по нему — «мои города»)
     ("ov_conf", "REAL DEFAULT 0"),  # уверенность Overture, что место существует: от 0.5 — «подтверждено»
+    ("social_check", "TEXT DEFAULT ''"),  # {"telegram": "ok"/"dead"/"?"} — живы ли ссылки на соцсети
+    ("social_at", "TEXT"),
     ("cat", "TEXT DEFAULT ''"),    # ниша: ключ из CATEGORIES (food, beauty ...)
 ]
 
@@ -346,7 +359,7 @@ OWN_COLS = ("status", "note", "hidden", "hidden_why")
 # Поля, которые нужны окну для списка: координаты, часы и служебное не гоняем — список в разы легче.
 LIST_FIELDS = ("id", "name", "kind", "address", "city", "phone", "email", "socials", "site", "site_state", "issues",
                "status", "note", "hidden", "hidden_why", "instagram", "chain", "score", "found_how", "found_at",
-               "checked_at", "searched_at", "map", "marked_at", "ov_conf")
+               "checked_at", "searched_at", "map", "marked_at", "ov_conf", "social_check")
 
 
 def map_link(row):
@@ -2298,6 +2311,95 @@ def run_parallel(token, items, work, report, workers=WORKERS):
     return counter["done"]
 
 
+# ---------- живы ли соцсети заведения ----------
+# Проверяем только то, что открыто без входа: Telegram (страница t.me показывает, есть ли аккаунт)
+# и обычные ссылки (свой сайт, Taplink, YouTube). Instagram и Facebook без входа профиль не
+# показывают — их честно помечаем «?» (проверить нельзя), а не «не работает».
+TG_NAME = re.compile(r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/([A-Za-z0-9_]{5,32})/?$", re.I)
+NO_CHECK = ("instagram.", "facebook.", "fb.", "fb.com", "tiktok.", "vk.com", "ok.ru")
+
+
+def check_social_link(key, value):
+    v = (value or "").strip()
+    if key in ("whatsapp", "viber", "instagram", "facebook", "tiktok", "vk"):
+        return "?"
+    if key == "telegram" or "t.me/" in v or "telegram.me/" in v:
+        m = TG_NAME.match(v if "/" in v else "https://t.me/" + v.lstrip("@"))
+        if not m:
+            return "?"  # ссылка-приглашение или номер — так не проверить
+        try:
+            req = urllib.request.Request("https://t.me/" + m.group(1), headers={"User-Agent": BROWSER_UA})
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                page = resp.read(60000).decode("utf-8", errors="ignore")
+        except Exception:
+            return "?"
+        return "ok" if "tgme_page_title" in page else "dead"
+    if not re.match(r"^https?://", v, re.I):
+        return "?"
+    host = host_of(v)
+    if any(h in host for h in NO_CHECK):
+        return "?"
+    public = host_is_public(host)
+    if public is None:
+        return "dead"  # такого домена больше нет
+    if public is False:
+        return "?"
+    try:
+        req = urllib.request.Request(v, headers={"User-Agent": BROWSER_UA, "Accept": "text/html"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            return "ok" if resp.status < 400 else "?"
+    except urllib.error.HTTPError as err:
+        return "dead" if err.code in (404, 410) else "?"
+    except Exception:
+        return "?"
+
+
+def check_socials(token, mine, deep):
+    """Перед поиском сайтов проверяем, живы ли соцсети заведений. -> (проверено, мёртвых ссылок)."""
+    with db() as con:
+        rows = [dict(r) for r in con.execute(
+            "SELECT id, socials FROM places WHERE hidden=0 AND coalesce(socials,'')<>''" +
+            ("" if deep else " AND social_at IS NULL") + mine + " ORDER BY score DESC")]
+    jobs = []
+    for r in rows:
+        links = []
+        for part in (r["socials"] or "").split(";"):
+            key, _, value = part.partition(":")
+            key, value = key.strip().lower(), value.strip()
+            if key and value:
+                links.append((key, value))
+        jobs.append((r["id"], links))
+    if not jobs:
+        return 0, 0
+    dead_total = 0
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+
+    def one(job):
+        pid, links = job
+        return pid, {k: check_social_link(k, v) for k, v in links}
+
+    setj(token, total=len(jobs), done=0, msg="Проверяю, живы ли соцсети заведений")
+    batch = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        for n, (pid, result) in enumerate(pool.map(one, jobs), 1):
+            if not alive(token):
+                pool.shutdown(wait=False, cancel_futures=True)
+                break
+            dead_total += sum(1 for x in result.values() if x == "dead")
+            batch.append((json.dumps(result, ensure_ascii=False), now, pid))
+            if len(batch) >= 200:
+                with DB_LOCK, db() as con:
+                    con.executemany("UPDATE places SET social_check=?, social_at=? WHERE id=?", batch)
+                batch.clear()
+            if n % 20 == 0:
+                setj(token, done=n, msg="Проверяю соцсети: %d из %d, не работают: %d" % (n, len(jobs), dead_total))
+    if batch:
+        with DB_LOCK, db() as con:
+            con.executemany("UPDATE places SET social_check=?, social_at=? WHERE id=?", batch)
+    bump()
+    return len(jobs), dead_total
+
+
 def run_check(token, deep, insta=False):
     """Ищет сайты у тех, у кого их нет в карте, и проверяет все известные сайты."""
     with db() as con:
@@ -2313,7 +2415,15 @@ def run_check(token, deep, insta=False):
         where2 = "site_state IN ('site','found') AND hidden=0" + ("" if deep else " AND checked_at IS NULL") + mine
         waiting = con.execute("SELECT COUNT(*) n FROM places WHERE " + where2).fetchone()["n"]
 
+    soc_checked, soc_dead = check_socials(token, mine, deep)  # сначала — живы ли соцсети
+    if not alive(token):
+        return
+
     if not to_find and not waiting:
+        if soc_checked:
+            setj(token, msg="Соцсети проверены: %d заведений, не работают ссылок: %d. Сайты уже проверены раньше."
+                 % (soc_checked, soc_dead))
+            return
         setj(token, msg="Проверять нечего: сначала найдите заведения, или всё уже проверено. "
                         "Чтобы пройти всё заново, включите «проверить всё заново».")
         return
@@ -3256,6 +3366,8 @@ a.mini{display:inline-block;border:1px solid var(--line2);border-radius:var(--r)
   transition:border-color .2s,color .2s,background-color .2s}
 a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rgba(var(--acc-rgb),.07)}
 .hdr-r{display:flex;align-items:center;gap:14px}
+a.mini.dead{text-decoration:line-through;opacity:.5;border-style:dashed}
+a.mini.live:after{content:" ✓";color:var(--good)}
 .pl{display:inline-block;font:700 10px/1 var(--mono);letter-spacing:.09em;padding:4px 7px;border-radius:5px;vertical-align:middle;margin-left:6px;border:0;min-height:0;white-space:nowrap}
 .pl-free{border:1px solid var(--line2);color:var(--mute);background:transparent}
 .pl-pro{background:linear-gradient(90deg,#5865F2,#00B0F4);color:#fff}
@@ -3759,7 +3871,9 @@ function digitsOf(value) {
 // Ссылки, по которым можно написать заведению в один клик.
 function linksFor(p) {
   const out = [], seen = new Set();
-  const add = (title, url) => { if (url && !seen.has(title)) { seen.add(title); out.push({ title, url }); } };
+  let sc = {};
+  try { sc = JSON.parse(p.social_check || '{}') || {}; } catch (e) {}
+  const add = (title, url, state) => { if (url && !seen.has(title)) { seen.add(title); out.push({ title, url, state }); } };
   for (const part of String(p.socials || '').split(';')) {
     const text = part.trim(); if (!text) continue;
     const i = text.indexOf(':'); if (i < 0) continue;
@@ -3768,8 +3882,9 @@ function linksFor(p) {
     if (key === 'viber') { const d = digitsOf(value); if (d.length >= 9) add('Viber', 'viber://chat?number=%2B' + d); continue; }
     const h = handleOf(value); if (!h) continue;
     const net = NET[key];
-    if (net) add(net[0], h.url || (net[1] + h.name));
-    else if (h.url) add(key, h.url);
+    if (sc[key] === 'dead' && key === 'telegram') continue;  // аккаунта нет — пусть будет Telegram по номеру
+    if (net) add(net[0], h.url || (net[1] + h.name), sc[key]);
+    else if (h.url) add(key, h.url, sc[key]);
   }
   if (p.site) {
     const host = (p.site.match(/^(?:https?:\/\/)?([^\/]+)/i) || [])[1] || '';
@@ -3784,7 +3899,9 @@ function linksFor(p) {
 }
 function linkRow(p, cls) {
   const box = el('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-top:6px' });
-  for (const l of linksFor(p)) box.append(el('a', { class: cls || 'mini', href: l.url, target: '_blank', rel: 'noopener noreferrer', text: l.title }));
+  for (const l of linksFor(p)) box.append(el('a', { class: (cls || 'mini') + (l.state === 'dead' ? ' dead' : l.state === 'ok' ? ' live' : ''),
+    href: l.url, target: '_blank', rel: 'noopener noreferrer', text: l.title,
+    title: l.state === 'dead' ? 'Ссылка не работает — аккаунт или страница удалены' : l.state === 'ok' ? 'Проверено: работает' : null }));
   return box.childNodes.length ? box : null;
 }
 function siteCell(p) {
