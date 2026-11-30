@@ -3804,7 +3804,7 @@ tick();
     // Пока человек листает — фон почти не трогаем, вся сила уходит на прокрутку.
     // Под списком фон закрыт вуалью, там хватает 15 кадров.
     const deep = scrollY > innerHeight * 1.1, scrolling = now - scrollAt < 200;
-    const gap = scrolling ? (deep ? 1e9 : 50) : deep ? 66 : THEME === 'grid' ? 33 : 16;
+    const gap = scrolling ? (deep ? 1e9 : 50) : deep ? 66 : (THEME === 'grid' || THEME === 'mono') ? 33 : 16;
     if (document.hidden || now - last < gap - 1) return;
     if (THEME !== 'grid') { last = now; drawTheme(now); return; }
     last = now;
@@ -4171,79 +4171,67 @@ tick();
     }
   }
 
-  // Монохром (в духе squidly/koln): облако белых точек на WebGL. При прокрутке страницы
-  // точки перетекают из слова ZORKO в сферу, галактику и рельеф; от курсора разбегаются,
-  // клик пускает ударную волну. Аддитивный блендинг: где точки гуще — там белее.
-  const MONO_VS = `
-attribute vec3 a; attribute vec3 b; attribute vec3 r;
-uniform float uK, uT, uAsp, uPix, uFade, uZoom; uniform vec2 uM, uRot; uniform vec3 uS;
-varying float vA;
-void main() {
-  vec3 p = mix(a, b, uK);
-  float s = sin(uK * 3.14159);
-  p += (r - .5) * s * .9;
-  p += .012 * vec3(sin(uT * .7 + r.x * 40.), cos(uT * .6 + r.y * 40.), sin(uT * .5 + r.z * 40.));
-  float cy = cos(uRot.x), sy = sin(uRot.x), cp = cos(uRot.y), sp = sin(uRot.y);
-  p.xz = mat2(cy, -sy, sy, cy) * p.xz;
-  p.yz = mat2(cp, -sp, sp, cp) * p.yz;
-  float z = p.z + 2.6;
-  vec2 q = p.xy / z * 2.2 * uZoom; q.x /= uAsp;
-  vec2 d = q - uM; float dl = length(d * vec2(uAsp, 1.));
-  q += normalize(d + 1e-5) * .1 * exp(-dl * dl * 26.);
-  float age = uT - uS.z; vec2 e = q - uS.xy; float w = length(e * vec2(uAsp, 1.)) - age * 1.2;
-  q += normalize(e + 1e-5) * .06 * exp(-w * w * 80.) * exp(-age * 1.5) * step(0., age);
-  gl_Position = vec4(q, 0., 1.);
-  gl_PointSize = uPix * (1. + r.y * 1.7) * 2.6 / z;
-  vA = (.3 + .7 * r.z) * clamp(1.7 - z * .38, .2, 1.) * uFade;
-}`;
+  // Монохром: «жидкий металл». Полноэкранный шейдер: поверхность из закрученного шума
+  // отражает студийный свет — получается чёрный хром с белыми бликами. Курсор продавливает
+  // поверхность и пускает круги, клик — большую волну, прокрутка — течение вслед за страницей.
+  const MONO_VS = 'attribute vec2 p; void main() { gl_Position = vec4(p, 0., 1.); }';
   const MONO_FS = `
-precision mediump float; varying float vA;
-void main() { vec2 c = gl_PointCoord - .5; float a = smoothstep(.5, .0, length(c)); gl_FragColor = vec4(1., 1., 1., a * vA * .62); }`;
-  let gl = null, glc = null, glProg = null, glU = {}, glL = {}, glShapes = [], glR = null, glN = 0, glFail = false;
-  let mYaw = 0, mPitch = 0, spinA = 0, fadeNow = 1, shock = [0, 0, -99], anchors = [0, 1, 2, 3], anchorsAt = 0;
-  const smooth = (x) => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
-  function monoShapes(N) {
-    const out = [];
-    const tw = 720, th = 220, tc = document.createElement('canvas'); tc.width = tw; tc.height = th;
-    const g = tc.getContext('2d');
-    g.fillStyle = '#fff'; g.font = '900 188px "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif';
-    g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('ZORKO', tw / 2, th / 2 + 8);
-    const px = g.getImageData(0, 0, tw, th).data, pts = [];
-    for (let y = 0; y < th; y += 2) for (let x = 0; x < tw; x += 2) if (px[(y * tw + x) * 4 + 3] > 140) pts.push(x, y);
-    const A = new Float32Array(N * 3);
-    for (let i = 0; i < N; i++) {
-      const k = ((Math.random() * pts.length / 2) | 0) * 2;
-      A[i * 3] = (pts[k] + Math.random() * 2 - tw / 2) / tw * 2.4 + .42;  // справа, чтобы не спорить с заголовком
-      A[i * 3 + 1] = -(pts[k + 1] + Math.random() * 2 - th / 2) / tw * 2.4;
-      A[i * 3 + 2] = (Math.random() - .5) * .14;
+precision highp float;
+uniform vec2 uRes, uM; uniform float uT, uScroll, uFade, uK; uniform vec4 uRP[10];
+float h21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float n2(vec2 p) {
+  vec2 i = floor(p), f = fract(p), u = f * f * (3. - 2. * f);
+  return mix(mix(h21(i), h21(i + vec2(1., 0.)), u.x), mix(h21(i + vec2(0., 1.)), h21(i + vec2(1., 1.)), u.x), u.y);
+}
+float fbm(vec2 p) {
+  float s = 0., a = .5; mat2 m = mat2(1.6, 1.2, -1.2, 1.6);
+  for (int i = 0; i < 3; i++) { s += a * n2(p); p = m * p; a *= .42; }
+  return s;
+}
+float height(vec2 p) {
+  float t = uT * .05;
+  vec2 q = vec2(fbm(p + vec2(0., t)), fbm(p + vec2(5.2, 1.3) - t));
+  vec2 r = vec2(fbm(p + 2.6 * q + vec2(1.7, 9.2) + t * .7), fbm(p + 2.6 * q + vec2(8.3, 2.8) - t * .6));
+  float h = fbm(p * .9 + 2.2 * r);
+  for (int i = 0; i < 10; i++) {
+    vec4 R = uRP[i]; float age = uT - R.z;
+    if (R.w > 0. && age > 0. && age < 4.5) {
+      float w = length(p - R.xy) - age * .38;
+      h += R.w * .06 * sin(w * 30.) * exp(-w * w * 26.) * exp(-age * 1.05);
     }
-    out.push(A);
-    const B = new Float32Array(N * 3), ga = Math.PI * (3 - Math.sqrt(5));
-    for (let i = 0; i < N; i++) {
-      const y = 1 - 2 * (i + .5) / N, rr = Math.sqrt(1 - y * y), t = ga * i, Rr = .82 + (Math.random() - .5) * .04;
-      B[i * 3] = Math.cos(t) * rr * Rr; B[i * 3 + 1] = y * Rr; B[i * 3 + 2] = Math.sin(t) * rr * Rr;
-    }
-    out.push(B);
-    const C = new Float32Array(N * 3);
-    for (let i = 0; i < N; i++) {
-      const arm = i % 3, t = Math.pow(Math.random(), .75), ang = t * 9 + arm * 2.094 + (Math.random() - .5) * .6 * (1 - t * .6);
-      const rad = .06 + t * 1.2;
-      C[i * 3] = Math.cos(ang) * rad; C[i * 3 + 2] = Math.sin(ang) * rad; C[i * 3 + 1] = (Math.random() - .5) * .14 * (1 - t * .7);
-    }
-    out.push(C);
-    const D = new Float32Array(N * 3), side = Math.ceil(Math.sqrt(N));
-    for (let i = 0; i < N; i++) {
-      const gx = (i % side) / side * 3.6 - 1.8, gz = Math.floor(i / side) / side * 3.6 - 1.8;
-      D[i * 3] = gx; D[i * 3 + 2] = gz;
-      D[i * 3 + 1] = -.42 + .17 * Math.sin(gx * 3.1) * Math.cos(gz * 2.4) + .06 * Math.sin(gx * 7 + gz * 5);
-    }
-    out.push(D);
-    return out;
   }
+  float dm = length(p - uM);
+  h -= .14 * exp(-dm * dm * 22.);
+  return h;
+}
+float env(vec3 r) {
+  float top = smoothstep(.45, .95, r.y);
+  float s1 = smoothstep(.16, .0, abs(r.x * .85 + r.y * .4 - .3));
+  float s2 = smoothstep(.10, .0, abs(r.x * .45 - r.y * .9 + .5)) * .6;
+  float rim = smoothstep(.75, 1., abs(r.x)) * .35;
+  return .03 + top * 1.1 + s1 * .95 + s2 + rim;
+}
+void main() {
+  vec2 uv = gl_FragCoord.xy / uRes; float asp = uRes.x / uRes.y;
+  vec2 p = (uv - .5) * vec2(asp, 1.) * 1.15 + vec2(0., uScroll);
+  float e = 2.6 / uRes.y;
+  float h = height(p), hx = height(p + vec2(e, 0.)), hy = height(p + vec2(0., e));
+  vec3 n = normalize(vec3((h - hx) / e * uK, (h - hy) / e * uK, 1.));
+  vec3 r = reflect(vec3(0., 0., -1.), n);
+  float fres = pow(1. - n.z, 2.);
+  float c = env(r) * (.6 + .6 * fres) + fres * .15;
+  c *= .6 + .8 * smoothstep(.15, .85, h);
+  float vig = smoothstep(1.5, .3, length((uv - .5) * vec2(asp, 1.)));
+  c *= mix(.35, 1., vig) * uFade;
+  c = pow(clamp(c, 0., 1.4), 1.2);
+  gl_FragColor = vec4(vec3(c), 1.);
+}`;
+  let gl = null, glc = null, glProg = null, glU = {}, glFail = false, glScale = .6;
+  let fadeNow = 1, rp = new Float32Array(40), rpI = 0, rpLast = 0, rpX = -9, rpY = -9;
   function monoSize() {
     if (!gl) return;
-    const d = Math.min(W < 760 ? 1.25 : 1.75, window.devicePixelRatio || 1);
-    glc.width = Math.round(W * d); glc.height = Math.round(H * d); glc.dataset.d = d;
+    glScale = W < 760 ? .42 : .6;  // жидкость гладкая — считаем в меньшем разрешении, браузер растянет
+    glc.width = Math.round(W * glScale); glc.height = Math.round(H * glScale);
     gl.viewport(0, 0, glc.width, glc.height);
   }
   function monoInit() {
@@ -4251,7 +4239,7 @@ void main() { vec2 c = gl_PointCoord - .5; float a = smoothstep(.5, .0, length(c
     try {
       glc = document.createElement('canvas'); glc.id = 'gl'; glc.setAttribute('aria-hidden', 'true');
       document.body.prepend(glc);
-      gl = glc.getContext('webgl', { antialias: false, alpha: false });
+      gl = glc.getContext('webgl', { antialias: false, alpha: false, depth: false });
       if (!gl) throw new Error('no webgl');
       const sh = (type, src) => {
         const o = gl.createShader(type); gl.shaderSource(o, src); gl.compileShader(o);
@@ -4261,56 +4249,48 @@ void main() { vec2 c = gl_PointCoord - .5; float a = smoothstep(.5, .0, length(c
       glProg = gl.createProgram();
       gl.attachShader(glProg, sh(gl.VERTEX_SHADER, MONO_VS)); gl.attachShader(glProg, sh(gl.FRAGMENT_SHADER, MONO_FS));
       gl.linkProgram(glProg); gl.useProgram(glProg);
-      for (const n of ['uK', 'uT', 'uAsp', 'uPix', 'uM', 'uRot', 'uS', 'uFade', 'uZoom']) glU[n] = gl.getUniformLocation(glProg, n);
-      for (const n of ['a', 'b', 'r']) { glL[n] = gl.getAttribLocation(glProg, n); gl.enableVertexAttribArray(glL[n]); }
-      const hc = navigator.hardwareConcurrency || 4;
-      glN = W < 760 ? 22000 : hc >= 8 ? 80000 : 45000;  // точек по силе устройства
-      glShapes = monoShapes(glN).map((arr) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW); return b; });
-      const Rr = new Float32Array(glN * 3); for (let i = 0; i < Rr.length; i++) Rr[i] = Math.random();
-      glR = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, glR); gl.bufferData(gl.ARRAY_BUFFER, Rr, gl.STATIC_DRAW);
-      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE); gl.disable(gl.DEPTH_TEST);
+      for (const n of ['uRes', 'uM', 'uT', 'uScroll', 'uFade', 'uK', 'uRP']) glU[n] = gl.getUniformLocation(glProg, n);
+      const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(glProg, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
       monoSize();
     } catch (e) {
+      console.warn('zorko mono:', e && e.message);
       glFail = true; if (glc) glc.remove(); glc = null; gl = null;  // без WebGL — просто чёрный фон
     }
   }
-  function monoAnchors() {
-    // точки, где фигура меняется: начало страницы, поиск, подпись, список
-    const q = ['#scan-form', '#my-name', '#rows'].map((sel) => document.querySelector(sel));
-    anchors = [0].concat(q.map((n, i) => n ? n.getBoundingClientRect().top + scrollY - innerHeight * .65 : (i + 1) * innerHeight));
-    for (let i = 1; i < anchors.length; i++) anchors[i] = Math.max(anchors[i], anchors[i - 1] + 50);
-  }
-  function bindShape(name, buf) { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.vertexAttribPointer(glL[name], 3, gl.FLOAT, false, 0, 0); }
-  function drawMono(now, dt) {
-    if (!gl) { cx.globalAlpha = 1; cx.fillStyle = '#000'; cx.fillRect(0, 0, W, H); return; }
-    if (now - anchorsAt > 600) { monoAnchors(); anchorsAt = now; }
-    const y = scrollY;
-    let i = 0;
-    while (i < anchors.length - 2 && y >= anchors[i + 1]) i++;
-    const f = clamp((y - anchors[i]) / Math.max(1, anchors[i + 1] - anchors[i]), 0, 1);
-    const k = smooth((f - .25) / .75);
-    const busy = document.body.classList.contains('busy') ? 3 : 1;
-    spinA += dt * .09 * busy * clamp(i + k, 0, 1);  // слово ZORKO не крутим, остальное медленно вращается
-    const pitchBase = [0, .1, .95, .45], pb = pitchBase[i] + (pitchBase[i + 1] - pitchBase[i]) * k;
-    const hasP = px > -999 && now - pAt < 4000;
-    mYaw += ((hasP ? (px / W - .5) * .6 : 0) - mYaw) * .05;
-    mPitch += ((hasP ? (py / H - .5) * .35 : 0) + pb - mPitch) * .05;
-    const deep = y > anchors[3] - innerHeight * .2;
-    fadeNow += ((deep ? .55 : 1) - fadeNow) * .05;
+  function surf(x, y) {  // экранная точка -> координата на поверхности жидкости
     const asp = W / H;
-    gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.useProgram(glProg);
-    bindShape('a', glShapes[i]); bindShape('b', glShapes[i + 1]); bindShape('r', glR);
-    gl.uniform1f(glU.uK, k); gl.uniform1f(glU.uT, now / 1000); gl.uniform1f(glU.uAsp, asp);
-    gl.uniform1f(glU.uPix, +glc.dataset.d || 1); gl.uniform1f(glU.uFade, fadeNow); gl.uniform1f(glU.uZoom, Math.min(1, asp / 1.1));
-    gl.uniform2f(glU.uM, hasP ? px / W * 2 - 1 : 9, hasP ? 1 - py / H * 2 : 9);
-    gl.uniform2f(glU.uRot, mYaw + spinA, mPitch);
-    gl.uniform3f(glU.uS, shock[0], shock[1], shock[2]);
-    gl.drawArrays(gl.POINTS, 0, glN);
+    return [(x / W - .5) * asp * 1.15, (.5 - y / H) * 1.15 + scrollY / H * .5];
   }
-  addEventListener('pointerdown', (e) => {
-    if (THEME === 'mono') shock = [e.clientX / W * 2 - 1, 1 - e.clientY / H * 2, performance.now() / 1000];
+  function ripple(x, y, power) {
+    const q = surf(x, y), k = (rpI++ % 10) * 4;
+    rp[k] = q[0]; rp[k + 1] = q[1]; rp[k + 2] = performance.now() / 1000; rp[k + 3] = power;
+  }
+  addEventListener('pointermove', (e) => {
+    if (THEME !== 'mono') return;
+    const now = performance.now();
+    if (now - rpLast > 90 && Math.hypot(e.clientX - rpX, e.clientY - rpY) > 26) {
+      rpLast = now; rpX = e.clientX; rpY = e.clientY; ripple(e.clientX, e.clientY, .55);
+    }
   }, { passive: true });
+  addEventListener('pointerdown', (e) => { if (THEME === 'mono') ripple(e.clientX, e.clientY, 1.6); }, { passive: true });
+  function drawMono(now) {
+    if (!gl) { cx.globalAlpha = 1; cx.fillStyle = '#000'; cx.fillRect(0, 0, W, H); return; }
+    const deep = scrollY > innerHeight * 1.6;
+    fadeNow += ((deep ? .5 : 1) - fadeNow) * .05;
+    const hasP = px > -999 && now - pAt < 4000, m = hasP ? surf(px, py) : [99, 99];
+    const busy = document.body.classList.contains('busy') ? 2.2 : 1;
+    gl.useProgram(glProg);
+    gl.uniform2f(glU.uRes, glc.width, glc.height);
+    gl.uniform2f(glU.uM, m[0], m[1]);
+    gl.uniform1f(glU.uT, now / 1000);
+    gl.uniform1f(glU.uScroll, scrollY / H * .5);
+    gl.uniform1f(glU.uFade, fadeNow);
+    gl.uniform1f(glU.uK, .36);
+    gl.uniform4fv(glU.uRP, rp);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
   // курсор-инверсия: белый круг с mix-blend-mode: difference догоняет мышь
   let curEl = null, curX = -100, curY = -100;
   function monoCursor(on) {
@@ -4339,7 +4319,7 @@ void main() { vec2 c = gl_PointCoord - .5; float a = smoothstep(.5, .0, length(c
   function drawTheme(now) {
     const dt = Math.min(.05, lastT ? (now - lastT) / 1000 : .016); lastT = now;
     if (THEME === 'storm') drawStorm(now, dt); else if (THEME === 'matrix') drawMatrix(now, dt);
-    else if (THEME === 'mono') drawMono(now, dt); else drawSakura(now, dt);
+    else if (THEME === 'mono') drawMono(now); else drawSakura(now, dt);
   }
   function setTheme(v) {
     THEME = ['grid', 'storm', 'sakura', 'matrix', 'mono'].includes(v) ? v : 'grid';
