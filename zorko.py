@@ -211,8 +211,13 @@ TRANSLIT = {
 
 DB_LOCK = threading.Lock()
 JOB_LOCK = threading.Lock()
-JOB = {"running": False, "kind": "", "done": 0, "total": 0, "found": 0, "added": 0,
-       "msg": "", "error": "", "stop": False, "token": 0, "started": 0.0}
+# Задачи (поиск, проверка сайтов): у каждого пользователя своя, можно одновременно.
+IDLE_JOB = {"running": False, "kind": "", "done": 0, "total": 0, "found": 0, "added": 0,
+            "msg": "", "error": "", "stop": False, "token": 0, "started": 0.0, "uid": 0}
+JOBS = {}        # номер задачи -> её состояние
+USER_JOB = {}    # пользователь -> номер его последней задачи
+TOKEN = [0]
+MAX_JOBS = 4     # больше задач разом сервер не берёт
 REV = [0]  # растёт при каждом изменении базы, чтобы окно знало, когда перечитать список
 
 
@@ -239,6 +244,7 @@ COLUMNS = [
     ("instagram", "TEXT DEFAULT ''"), ("insta_at", "TEXT"),
     ("hidden_why", "TEXT DEFAULT ''"),
     ("ov_id", "TEXT DEFAULT ''"),  # совпавшая запись из Overture Maps
+    ("area", "TEXT DEFAULT ''"),   # город, в поиске которого нашлось заведение (по нему — «мои города»)
 ]
 
 
@@ -270,6 +276,9 @@ def init_db():
                     "note TEXT DEFAULT '', hidden INTEGER DEFAULT 0, PRIMARY KEY(uid, place_id))")
         con.execute("CREATE INDEX IF NOT EXISTS marks_place ON marks(place_id)")
         con.execute("CREATE TABLE IF NOT EXISTS user_settings(uid INTEGER, key TEXT, value TEXT, PRIMARY KEY(uid, key))")
+        con.execute("CREATE TABLE IF NOT EXISTS user_cities(uid INTEGER, city TEXT, PRIMARY KEY(uid, city))")
+        con.execute("UPDATE places SET area=city WHERE coalesce(area,'')=''")
+        con.execute("CREATE INDEX IF NOT EXISTS places_area ON places(area)")
         if not con.execute("SELECT 1 FROM settings WHERE key='marks_moved'").fetchone():
             # Статусы, заметки и ручное «скрыть» раньше были общими — переносим их владельцу (uid 0).
             con.execute("""INSERT OR IGNORE INTO marks(uid, place_id, status, note, hidden)
@@ -280,6 +289,17 @@ def init_db():
             con.execute("INSERT OR IGNORE INTO user_settings(uid, key, value) SELECT 0, key, value FROM settings "
                         "WHERE key IN ('my_name', 'offer', 'ui', 'lang')")
             con.execute("INSERT INTO settings(key, value) VALUES('marks_moved', '1')")
+        if not con.execute("SELECT 1 FROM settings WHERE key='cities_moved'").fetchone():
+            # До раздельных поисков все города были общими: владельцу (и версии на ПК) — все,
+            # остальным — города, где у них уже есть статусы или заметки.
+            con.execute("INSERT OR IGNORE INTO user_cities(uid, city) SELECT 0, area FROM places "
+                        "WHERE coalesce(area,'')<>'' GROUP BY area")
+            con.execute("INSERT OR IGNORE INTO user_cities(uid, city) SELECT 1, area FROM places "
+                        "WHERE coalesce(area,'')<>'' GROUP BY area")
+            con.execute("""INSERT OR IGNORE INTO user_cities(uid, city)
+                SELECT DISTINCT m.uid, p.area FROM marks m JOIN places p ON p.id=m.place_id
+                WHERE m.uid>1 AND coalesce(p.area,'')<>''""")
+            con.execute("INSERT INTO settings(key, value) VALUES('cities_moved', '1')")
         if not con.execute("SELECT 1 FROM settings WHERE key='invite'").fetchone():
             con.execute("INSERT INTO settings(key, value) VALUES('invite', ?)", (secrets.token_hex(4),))
     # WAL: окно читает список, пока потоки пишут результаты, и никто никого не ждёт.
@@ -317,9 +337,12 @@ def map_link(row):
     return "https://www.openstreetmap.org/" + row["id"]
 
 
-def list_filter(q):
+def list_filter(q, uid=0):
     """Фильтры списка из окна -> условия SQL. Отдельно — условия без вкладки (для счётчиков вкладок)."""
     conds, args = [], []
+    if AUTH:
+        conds.append("area IN (SELECT city FROM user_cities WHERE uid=?)")
+        args.append(uid)
     if q.get("hidden") != "1":
         conds.append("hidden=0")
     if q.get("chain") == "1":
@@ -360,7 +383,7 @@ def list_filter(q):
 
 
 def list_ids(uid, q):
-    conds, args, _, _, order = list_filter(q)
+    conds, args, _, _, order = list_filter(q, uid)
     where = (" WHERE " + " AND ".join(conds)) if conds else ""
     with db() as con:
         return set(r[0] for r in con.execute("SELECT id FROM (" + PLACE_SELECT + ")" + where, [uid] + args))
@@ -546,6 +569,7 @@ def register_user(login, password, invite, ip):
         if uid == 1:  # первый — владелец: ему достаются статусы и подпись, что были до аккаунтов
             con.execute("UPDATE OR IGNORE marks SET uid=1 WHERE uid=0")
             con.execute("UPDATE OR IGNORE user_settings SET uid=1 WHERE uid=0")
+            con.execute("INSERT OR IGNORE INTO user_cities(uid, city) SELECT 1, city FROM user_cities WHERE uid=0")
     return uid
 
 
@@ -943,7 +967,7 @@ def parse_element(el):
 
 def save_places(elements, city, cc):
     """Сохраняет найденное. Статусы, заметки и найденные сайты у известных заведений не трогает."""
-    added = 0
+    added, touched = 0, []
     now = datetime.datetime.now().isoformat(timespec="seconds")
     with DB_LOCK, db() as con:
         for el in elements:
@@ -952,6 +976,7 @@ def save_places(elements, city, cc):
                 continue
             p["city"] = p["city"] or city
             p["cc"] = cc
+            touched.append((city, p["id"]))
             old = con.execute("SELECT issues, website, found_site FROM places WHERE id=?", (p["id"],)).fetchone()
             if old is None:
                 # дубль: то же название в пределах 150 метров (точка и здание отмечены дважды)
@@ -987,6 +1012,7 @@ def save_places(elements, city, cc):
                     chain=:chain,site_state=:site_state,wikidata=:wikidata,score=:score,
                     instagram=CASE WHEN :instagram<>'' THEN :instagram ELSE instagram END WHERE id=:id""",
                             dict(p, issues=json.dumps(p["issues"], ensure_ascii=False)))
+        con.executemany("UPDATE places SET area=? WHERE id=?", touched)
     bump()
     return added
 
@@ -1532,31 +1558,58 @@ def check_site(website):
 
 # ---------- фоновые задачи ----------
 
-def start_job(kind, target, *args):
+def job_of(uid):
+    return JOBS.get(USER_JOB.get(uid), IDLE_JOB)
+
+
+def job_uid(token):
+    return JOBS.get(token, IDLE_JOB)["uid"]
+
+
+def start_job(uid, kind, target, *args):
     with JOB_LOCK:
-        if JOB["running"]:
-            raise ValueError("Уже идёт другая задача. Дождитесь её или нажмите «Остановить».")
-        token = JOB["token"] + 1
-        JOB.update(running=True, kind=kind, done=0, total=0, found=0, added=0, msg="Запускаю", error="",
-                   stop=False, token=token, started=time.time())
+        if job_of(uid)["running"]:
+            raise ValueError("Уже идёт ваша задача. Дождитесь её или нажмите «Остановить».")
+        if sum(1 for j in JOBS.values() if j["running"]) >= MAX_JOBS:
+            raise ValueError("Сервер сейчас занят другими поисками. Попробуйте через минуту.")
+        TOKEN[0] += 1
+        token = TOKEN[0]
+        JOBS[token] = dict(IDLE_JOB, running=True, kind=kind, msg="Запускаю", token=token,
+                           started=time.time(), uid=uid)
+        USER_JOB[uid] = token
+        for old in [t for t, j in JOBS.items() if not j["running"] and t not in USER_JOB.values()]:
+            del JOBS[old]  # законченные чужие задачи больше не нужны
     threading.Thread(target=_job_wrapper, args=(token, target) + args, daemon=True).start()
 
 
-def stop_job():
-    """Останавливает сразу: фоновый поток сам заметит это и тихо завершится."""
+def stop_job(uid):
+    """Останавливает только свою задачу: фоновый поток сам заметит это и тихо завершится."""
     with JOB_LOCK:
-        if JOB["running"]:
-            JOB.update(running=False, stop=True, msg="Остановлено")
+        job = job_of(uid)
+        if job["running"]:
+            job.update(running=False, stop=True, msg="Остановлено")
 
 
 def alive(token):
-    return JOB["token"] == token and JOB["running"] and not JOB["stop"]
+    job = JOBS.get(token)
+    return bool(job) and job["running"] and not job["stop"]
 
 
 def setj(token, **values):
-    """Меняет состояние задачи, только если она всё ещё текущая и не остановлена."""
-    if JOB["token"] == token and not JOB["stop"]:
-        JOB.update(values)
+    """Меняет состояние задачи, только если она не остановлена."""
+    job = JOBS.get(token)
+    if job and not job["stop"]:
+        job.update(values)
+
+
+def my_cities_sql(uid):
+    """Условие «только города, которые этот человек искал сам» (на своём компьютере — все)."""
+    return (" AND area IN (SELECT city FROM user_cities WHERE uid=%d)" % int(uid)) if AUTH else ""
+
+
+def add_user_city(uid, city):
+    with DB_LOCK, db() as con:
+        con.execute("INSERT OR IGNORE INTO user_cities(uid, city) VALUES(?, ?)", (uid, city))
 
 
 def pause(token, seconds):
@@ -1780,6 +1833,7 @@ def merge_overture(box, city, cc, cat_keys):
             if match:
                 if ov_enrich(con, match, p):
                     enriched += 1
+                con.execute("UPDATE places SET area=? WHERE id=? AND coalesce(area,'')=''", (city, match["id"]))
                 continue
             p["issues"] = "[]"
             p["score"] = score_place(p)
@@ -1788,6 +1842,7 @@ def merge_overture(box, city, cc, cat_keys):
                 VALUES(:id,:name,:kind,:lat,:lon,:address,:city,:cc,:phone,:email,:website,:socials,:hours,
                 :chain,:site_state,:wikidata,:instagram,:issues,:score,'new','',:found_at,0,'',:ov_id)""",
                         dict(p, found_at=now))
+            con.execute("UPDATE places SET area=? WHERE id=?", (city, p["id"]))
             added += 1
             o = dict(p, found_site="", tk=tkey(p["name"]))
             grid.setdefault(cell(p["lat"], p["lon"]), []).append(o)
@@ -1817,6 +1872,7 @@ def run_scan(token, cities, cat_keys, cell_km=0):
         name, cc, s, n, w, e = geocode(city)
         tasks.append([name, cc, (s, w, n, e), 0])
         city_boxes.append((name, cc, (s, w, n, e)))
+        add_user_city(job_uid(token), name)  # теперь этот город в списке у того, кто искал
         if i + 1 < len(cities):
             pause(token, 1.2)  # правила бесплатного поиска городов: не чаще раза в секунду
         if not alive(token):
@@ -1942,9 +1998,10 @@ def run_check(token, deep, insta=False):
             site = row["website"] or row["found_site"]
             if site and not is_social(site):
                 known.setdefault(normalize_name(row["name"]), site)
-        where = "site_state='none' AND hidden=0" + ("" if deep else " AND searched_at IS NULL")
+        mine = my_cities_sql(job_uid(token))
+        where = "site_state='none' AND hidden=0" + ("" if deep else " AND searched_at IS NULL") + mine
         to_find = [dict(r) for r in con.execute("SELECT * FROM places WHERE " + where + " ORDER BY score DESC")]
-        where2 = "site_state IN ('site','found') AND hidden=0" + ("" if deep else " AND checked_at IS NULL")
+        where2 = "site_state IN ('site','found') AND hidden=0" + ("" if deep else " AND checked_at IS NULL") + mine
         waiting = con.execute("SELECT COUNT(*) n FROM places WHERE " + where2).fetchone()["n"]
 
     if not to_find and not waiting:
@@ -2013,7 +2070,8 @@ def run_check(token, deep, insta=False):
     counts["insta"] = 0
     if insta and alive(token):
         with db() as con:
-            where3 = "site_state='none' AND hidden=0 AND instagram=''" + ("" if deep else " AND insta_at IS NULL")
+            where3 = ("site_state='none' AND hidden=0 AND instagram=''" + ("" if deep else " AND insta_at IS NULL") +
+                      my_cities_sql(job_uid(token)))
             to_insta = [dict(r) for r in con.execute(
                 "SELECT * FROM places WHERE " + where3 + " ORDER BY score DESC LIMIT ?", (INSTAGRAM_LIMIT,))]
         setj(token, total=done_find + len(to_insta))
@@ -2515,14 +2573,15 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/favicon.ico":
             self.reply(204, b"", "image/x-icon")
         elif url.path == "/api/state":
-            job = dict(JOB)
+            job = dict(job_of(uid))
             job["eta"] = 0
             if job["running"] and job["done"]:
                 job["eta"] = int((time.time() - job["started"]) / job["done"] * (job["total"] - job["done"]))
             with db() as con:
+                mine = my_cities_sql(uid)
                 stats = {r["site_state"]: r["n"] for r in con.execute(
-                    "SELECT site_state, COUNT(*) n FROM places WHERE hidden=0 GROUP BY site_state")}
-                stats["hidden"] = con.execute("SELECT COUNT(*) n FROM places WHERE hidden=1").fetchone()["n"]
+                    "SELECT site_state, COUNT(*) n FROM places WHERE hidden=0" + mine + " GROUP BY site_state")}
+                stats["hidden"] = con.execute("SELECT COUNT(*) n FROM places WHERE hidden=1" + mine).fetchone()["n"]
             me = None
             if AUTH:
                 with db() as con:
@@ -2533,7 +2592,7 @@ class Handler(BaseHTTPRequestHandler):
                              "categories": [[c[0], c[1]] for c in CATEGORIES], "statuses": STATUSES})
         elif url.path == "/api/places":
             q = {k: v[0] for k, v in query.items()}
-            conds, args, base, base_args, order = list_filter(q)
+            conds, args, base, base_args, order = list_filter(q, uid)
             offset = max(0, int(q.get("offset") or 0))
             limit = max(1, min(1000, int(q.get("limit") or 200)))
             inner = "(" + PLACE_SELECT + ")"
@@ -2548,8 +2607,8 @@ class Handler(BaseHTTPRequestHandler):
                 cities = None
                 if offset == 0:
                     cities = [[r[0], r[1]] for r in con.execute(
-                        "SELECT city, COUNT(*) FROM places WHERE hidden=0 AND coalesce(city,'')<>'' "
-                        "GROUP BY city ORDER BY COUNT(*) DESC LIMIT 500")]
+                        "SELECT city, COUNT(*) FROM places WHERE hidden=0 AND coalesce(city,'')<>''" +
+                        my_cities_sql(uid) + " GROUP BY city ORDER BY COUNT(*) DESC LIMIT 500")]
             slim = []
             for r in rows:
                 r["issues"] = json.loads(r["issues"] or "[]")
@@ -2646,13 +2705,13 @@ class Handler(BaseHTTPRequestHandler):
                 if len(cities) > MAX_CITIES:
                     raise ValueError("За один раз можно искать не больше %d городов." % MAX_CITIES)
                 cats = [str(c) for c in (data.get("cats") or [])]
-                start_job("scan", run_scan, cities, cats, float(data.get("cell_km") or 5))
+                start_job(uid, "scan", run_scan, cities, cats, float(data.get("cell_km") or 5))
             elif path == "/api/check":
-                start_job("check", run_check, bool(data.get("deep")), bool(data.get("insta")))
+                start_job(uid, "check", run_check, bool(data.get("deep")), bool(data.get("insta")))
             elif path == "/api/ping":
-                start_job("ping", run_ping)
+                start_job(uid, "ping", run_ping)
             elif path == "/api/stop":
-                stop_job()
+                stop_job(uid)
             elif path == "/api/place":
                 status = str(data.get("status", "new"))
                 if status not in dict(STATUSES):
@@ -2697,8 +2756,8 @@ class Handler(BaseHTTPRequestHandler):
                 extra["path"], extra["rows"] = save_csv_file(
                     list_ids(uid, {k: str(v) for k, v in filt.items()}) if isinstance(filt, dict) else None, uid)
             elif path == "/api/clear":
-                if JOB["running"]:
-                    raise ValueError("Сначала остановите текущую задачу.")
+                if any(j["running"] for j in JOBS.values()):
+                    raise ValueError("Сначала дождитесь, пока закончатся все поиски.")
                 if AUTH and uid != 1:
                     raise ValueError("Очистить общую базу может только владелец.")
                 with DB_LOCK, db() as con:
