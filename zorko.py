@@ -245,6 +245,7 @@ COLUMNS = [
     ("hidden_why", "TEXT DEFAULT ''"),
     ("ov_id", "TEXT DEFAULT ''"),  # совпавшая запись из Overture Maps
     ("area", "TEXT DEFAULT ''"),   # город, в поиске которого нашлось заведение (по нему — «мои города»)
+    ("ov_conf", "REAL DEFAULT 0"),  # уверенность Overture, что место существует: от 0.5 — «подтверждено»
     ("cat", "TEXT DEFAULT ''"),    # ниша: ключ из CATEGORIES (food, beauty ...)
 ]
 
@@ -283,6 +284,13 @@ def init_db():
                     "PRIMARY KEY(uid, day, kind))")
         con.execute("UPDATE places SET area=city WHERE coalesce(area,'')=''")
         con.execute("CREATE INDEX IF NOT EXISTS places_area ON places(area)")
+        # заведение «принадлежит» всем городам, в поисках которых оно нашлось (соседние города пересекаются)
+        con.execute("CREATE TABLE IF NOT EXISTS place_areas(place_id TEXT, area TEXT, PRIMARY KEY(place_id, area))")
+        con.execute("CREATE INDEX IF NOT EXISTS place_areas_area ON place_areas(area)")
+        con.execute("INSERT OR IGNORE INTO place_areas(place_id, area) SELECT id, area FROM places "
+                    "WHERE coalesce(area,'')<>''")
+        if "updated" not in {r["name"] for r in con.execute("PRAGMA table_info(marks)")}:
+            con.execute("ALTER TABLE marks ADD COLUMN updated TEXT")
         if not con.execute("SELECT 1 FROM settings WHERE key='marks_moved'").fetchone():
             # Статусы, заметки и ручное «скрыть» раньше были общими — переносим их владельцу (uid 0).
             con.execute("""INSERT OR IGNORE INTO marks(uid, place_id, status, note, hidden)
@@ -338,7 +346,7 @@ OWN_COLS = ("status", "note", "hidden", "hidden_why")
 # Поля, которые нужны окну для списка: координаты, часы и служебное не гоняем — список в разы легче.
 LIST_FIELDS = ("id", "name", "kind", "address", "city", "phone", "email", "socials", "site", "site_state", "issues",
                "status", "note", "hidden", "hidden_why", "instagram", "chain", "score", "found_how", "found_at",
-               "checked_at", "searched_at", "map")
+               "checked_at", "searched_at", "map", "marked_at", "ov_conf")
 
 
 def map_link(row):
@@ -354,10 +362,9 @@ def list_filter(q, uid=0):
     """Фильтры списка из окна -> условия SQL. Отдельно — условия без вкладки (для счётчиков вкладок)."""
     conds, args = [], []
     if AUTH:
-        conds.append("area IN (SELECT city FROM user_cities WHERE uid=?)")
-        args.append(uid)
+        conds.append(MINE_SQL % int(uid))
     if q.get("hidden") != "1":
-        conds.append("hidden=0")
+        conds.append("(hidden=0 OR (hidden_why='закрылось' AND status<>'new'))")
     if q.get("chain") == "1":
         conds.append("chain=0")
     contact = q.get("contact", "")
@@ -390,6 +397,9 @@ def list_filter(q, uid=0):
         tab_conds.append("status<>'new'")
     elif q.get("tab", "new") == "new":
         tab_conds.append("status='new'")
+    if q.get("fresh") == "1":  # только подтверждённые: есть в Overture с уверенностью от 50 %
+        for lst in (tab_conds, conds):
+            lst.append("coalesce(ov_conf,0)>=0.5")
     niches = [c for c in (q.get("cats") or "").split(",") if c in CATEGORY_KEYS]
     if q.get("cats") and q.get("cats") != "all":
         mark = "cat IN (%s)" % ",".join("?" * len(niches)) if niches else "1=0"
@@ -409,7 +419,8 @@ def list_ids(uid, q):
 PLACE_SELECT = ("SELECT p.id, " + ", ".join("p." + c for c, _ in COLUMNS if c not in OWN_COLS) +
                 """, COALESCE(m.status, 'new') AS status, COALESCE(m.note, '') AS note,
     CASE WHEN m.hidden=1 THEN 1 WHEN m.hidden=-1 THEN 0 ELSE p.hidden END AS hidden,
-    CASE WHEN m.hidden=1 THEN 'скрыто вручную' WHEN m.hidden=-1 THEN '' ELSE p.hidden_why END AS hidden_why
+    CASE WHEN m.hidden=1 THEN 'скрыто вручную' WHEN m.hidden=-1 THEN '' ELSE p.hidden_why END AS hidden_why,
+    m.updated AS marked_at
     FROM places p LEFT JOIN marks m ON m.place_id=p.id AND m.uid=? """)
 
 
@@ -417,6 +428,9 @@ def set_mark(con, uid, place_id, field, value):
     assert field in ("status", "note", "hidden")
     con.execute("INSERT OR IGNORE INTO marks(uid, place_id) VALUES(?, ?)", (uid, place_id))
     con.execute("UPDATE marks SET %s=? WHERE uid=? AND place_id=?" % field, (value, uid, place_id))
+    if field == "status":  # когда заведение попало в «Базу»
+        con.execute("UPDATE marks SET updated=? WHERE uid=? AND place_id=?",
+                    (datetime.datetime.now().isoformat(timespec="seconds"), uid, place_id))
 
 
 # ---------- вход ----------
@@ -1192,7 +1206,11 @@ def save_places(elements, city, cc):
                     chain=:chain,site_state=:site_state,wikidata=:wikidata,score=:score,
                     instagram=CASE WHEN :instagram<>'' THEN :instagram ELSE instagram END WHERE id=:id""",
                             dict(p, issues=json.dumps(p["issues"], ensure_ascii=False)))
-        con.executemany("UPDATE places SET area=?, cat=? WHERE id=?", touched)
+        con.executemany("UPDATE places SET area=CASE WHEN coalesce(area,'')='' THEN ? ELSE area END, cat=? "
+                        "WHERE id=?", touched)
+        con.executemany("INSERT OR IGNORE INTO place_areas(place_id, area) VALUES(?, ?)", [(i, c) for c, _k, i in touched])
+        con.executemany("UPDATE places SET hidden=0, hidden_why='' WHERE id=? AND hidden_why='закрылось'",
+                        [(i,) for _c, _k, i in touched])
     bump()
     return added
 
@@ -1782,9 +1800,12 @@ def setj(token, **values):
         job.update(values)
 
 
+MINE_SQL = "id IN (SELECT pa.place_id FROM place_areas pa JOIN user_cities uc ON uc.city=pa.area WHERE uc.uid=%s)"
+
+
 def my_cities_sql(uid):
     """Условие «только города, которые этот человек искал сам» (на своём компьютере — все)."""
-    return (" AND area IN (SELECT city FROM user_cities WHERE uid=%d)" % int(uid)) if AUTH else ""
+    return (" AND " + MINE_SQL % int(uid)) if AUTH else ""
 
 
 def add_user_city(uid, city):
@@ -1995,12 +2016,11 @@ def merge_overture(box, city, cc, cat_keys):
                 by_ov[o["ov_id"]] = o
         for r in rows:
             niche = ov_category(r["cat"], r["hier"])
-            if niche not in keys:
-                continue
             p = ov_place(r, city, cc)
-            p["cat"] = niche
-            if not (p["phone"] or p["email"] or p["socials"] or p["website"]) or not p["name"]:
-                continue  # написать некуда — такой лид бесполезен
+            p["cat"] = niche or "other"
+            p["ov_conf"] = float(r["confidence"] or 0)
+            if not p["name"]:
+                continue
             match = by_ov.get(r["id"])
             if not match:
                 tk, (ci, cj) = tkey(p["name"]), cell(p["lat"], p["lon"])
@@ -2015,8 +2035,15 @@ def merge_overture(box, city, cc, cat_keys):
             if match:
                 if ov_enrich(con, match, p):
                     enriched += 1
+                con.execute("UPDATE places SET ov_conf=max(coalesce(ov_conf,0), ?) WHERE id=?", (p["ov_conf"], match["id"]))
                 con.execute("UPDATE places SET area=? WHERE id=? AND coalesce(area,'')=''", (city, match["id"]))
+                con.execute("INSERT OR IGNORE INTO place_areas(place_id, area) VALUES(?, ?)", (match["id"], city))
+                if str(match["id"]).startswith("ov/"):
+                    con.execute("UPDATE places SET hidden=0, hidden_why='' WHERE id=? AND hidden_why='закрылось'",
+                                (match["id"],))
                 continue
+            if niche not in keys or not (p["phone"] or p["email"] or p["socials"] or p["website"]):
+                continue  # не та ниша или написать некуда — новым не добавляем
             p["issues"] = "[]"
             p["score"] = score_place(p)
             con.execute("""INSERT OR IGNORE INTO places(id,name,kind,lat,lon,address,city,cc,phone,email,website,
@@ -2024,7 +2051,8 @@ def merge_overture(box, city, cc, cat_keys):
                 VALUES(:id,:name,:kind,:lat,:lon,:address,:city,:cc,:phone,:email,:website,:socials,:hours,
                 :chain,:site_state,:wikidata,:instagram,:issues,:score,'new','',:found_at,0,'',:ov_id)""",
                         dict(p, found_at=now))
-            con.execute("UPDATE places SET area=?, cat=? WHERE id=?", (city, p["cat"], p["id"]))
+            con.execute("UPDATE places SET area=?, cat=?, ov_conf=? WHERE id=?", (city, p["cat"], p["ov_conf"], p["id"]))
+            con.execute("INSERT OR IGNORE INTO place_areas(place_id, area) VALUES(?, ?)", (p["id"], city))
             added += 1
             o = dict(p, found_site="", tk=tkey(p["name"]))
             grid.setdefault(cell(p["lat"], p["lon"]), []).append(o)
@@ -2131,6 +2159,105 @@ def run_scan(token, cities, cat_keys, cell_km=0):
     if failed:
         msg += ", не получилось участков: %d" % failed
     setj(token, msg=msg)
+
+
+# ---------- обновление базы: закрывшиеся заведения и свежие контакты ----------
+REFRESH_DAYS = 7
+
+
+def ov_ids_in(box):
+    if not os.path.exists(OV_DB):
+        return None
+    s, w, n, e = box
+    con = sqlite3.connect("file:%s?mode=ro" % OV_DB, uri=True, timeout=30)
+    try:
+        return {r[0] for r in con.execute("SELECT id FROM ov WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
+                                          (s, n, w, e))}
+    finally:
+        con.close()
+
+
+def run_refresh(token):
+    """Перепроверяет все города базы по свежим данным карты и Overture. Кого больше нет ни там,
+    ни там — помечаем «закрылось» (из «Новых» уходит, в «Базе» остаётся с пометкой)."""
+    filters, seen = [], set()
+    for _key, _title, flt in CATEGORIES:
+        for f in flt:
+            if f not in seen:
+                seen.add(f)
+                filters.append(f)
+    all_cats = [c[0] for c in CATEGORIES]
+    with db() as con:
+        areas = con.execute("""SELECT pa.area, MIN(p.lat), MAX(p.lat), MIN(p.lon), MAX(p.lon), MAX(p.cc)
+            FROM place_areas pa JOIN places p ON p.id=pa.place_id GROUP BY pa.area ORDER BY COUNT(*) DESC""").fetchall()
+    setj(token, total=len(areas))
+    closed = reopened_before = added = 0
+    skipped = []
+    with db() as con:
+        reopened_before = con.execute("SELECT COUNT(*) FROM places WHERE hidden_why='закрылось'").fetchone()[0]
+    for i, (area, s, n, w, e, cc) in enumerate(areas):
+        if not alive(token):
+            return
+        setj(token, done=i, msg="Обновляю базу: %s (%d из %d)" % (area, i + 1, len(areas)))
+        cc = cc or "ua"
+        box = (s - .005, w - .007, n + .005, e + .007)
+        try:
+            elements = ask_map(filters, box, lambda: alive(token), lambda *a: None,
+                               timeout=120, hedge=None, max_wait=150, cc=cc)
+        except RuntimeError:
+            skipped.append(area)
+            continue
+        if not alive(token):
+            return
+        fresh = {"%s/%s" % (el.get("type"), el.get("id")) for el in elements}
+        with db() as con:
+            osm_ids = [r[0] for r in con.execute(
+                "SELECT p.id FROM place_areas pa JOIN places p ON p.id=pa.place_id "
+                "WHERE pa.area=? AND p.id NOT LIKE 'ov/%'", (area,))]
+        if osm_ids and sum(1 for x in osm_ids if x in fresh) < len(osm_ids) * .5:
+            skipped.append(area)  # карта ответила подозрительно мало — лучше ничего не трогать
+            continue
+        added += save_places(elements, area, cc)
+        gone = [x for x in osm_ids if x not in fresh]
+        ov_now = ov_ids_in(box)
+        if ov_now:
+            a, _m = merge_overture(box, area, cc, all_cats)
+            added += a
+            with db() as con:
+                gone += [r[0] for r in con.execute(
+                    "SELECT p.id FROM place_areas pa JOIN places p ON p.id=pa.place_id "
+                    "WHERE pa.area=? AND p.id LIKE 'ov/%'", (area,)) if r[0][3:] not in ov_now]
+        with DB_LOCK, db() as con:
+            cur = con.executemany("UPDATE places SET hidden=1, hidden_why='закрылось' "
+                                  "WHERE id=? AND coalesce(hidden_why,'')<>'закрылось'", [(x,) for x in gone])
+            closed += max(0, cur.rowcount)
+        bump()
+    mark_chains()
+    dedupe()
+    with DB_LOCK, db() as con:
+        con.execute("INSERT INTO settings(key, value) VALUES('last_refresh', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(time.time()),))
+        still = con.execute("SELECT COUNT(*) FROM places WHERE hidden_why='закрылось'").fetchone()[0]
+    msg = "База обновлена: городов %d, закрылось %d, новых %d" % (len(areas) - len(skipped), closed, added)
+    reopened = max(0, reopened_before + closed - still)
+    if reopened:
+        msg += ", снова открылись %d" % reopened
+    if skipped:
+        msg += ". Пропущены (карта не ответила): %s" % ", ".join(skipped[:5])
+    setj(token, done=len(areas), msg=msg)
+
+
+def auto_refresh():
+    """Раз в неделю ночью обновляем базу сами (только на сервере)."""
+    while True:
+        time.sleep(1800)
+        try:
+            last = float(global_setting("last_refresh") or 0)
+            night = 2 <= datetime.datetime.now().hour < 6
+            if AUTH and night and time.time() - last > REFRESH_DAYS * 86400 and not any(j["running"] for j in JOBS.values()):
+                start_job(0, "refresh", run_refresh)
+        except Exception as err:
+            print("auto refresh:", err)
 
 
 def run_ping(token):
@@ -2919,6 +3046,10 @@ class Handler(BaseHTTPRequestHandler):
                 need_quota(uid, "check", "checks_day", "проверки сайтов")
                 start_job(uid, "check", run_check, bool(data.get("deep")), bool(data.get("insta")))
                 count_use(uid, "check")
+            elif path == "/api/refresh":
+                if AUTH and uid != 1:
+                    raise ValueError("Обновлять всю базу может только владелец.")
+                start_job(uid, "refresh", run_refresh)
             elif path == "/api/ping":
                 start_job(uid, "ping", run_ping)
             elif path == "/api/stop":
@@ -2973,8 +3104,10 @@ class Handler(BaseHTTPRequestHandler):
                 if AUTH and uid != 1:
                     raise ValueError("Очистить общую базу может только владелец.")
                 with DB_LOCK, db() as con:
-                    con.execute("DELETE FROM places")
-                    con.execute("DELETE FROM marks")
+                    # то, с чем вы уже работали («База»), не удаляем никогда
+                    con.execute("DELETE FROM marks WHERE status='new' AND coalesce(note,'')=''")
+                    con.execute("DELETE FROM places WHERE id NOT IN (SELECT place_id FROM marks)")
+                    con.execute("DELETE FROM place_areas WHERE place_id NOT IN (SELECT id FROM places)")
                 bump()
             else:
                 self.reply(404, {"error": "not found"})
@@ -3372,6 +3505,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     <button class="main mag" id="scan-btn" type="submit">Найти заведения</button>
     <button class="mag" id="check-btn" type="button" title="Для тех, у кого сайт не указан в карте, Zorko попробует найти сайт сам, а найденные сайты проверит">Искать и проверять сайты</button>
     <button id="stop-btn" type="button" disabled>Остановить</button>
+    <button id="refresh-btn" type="button" hidden title="Перепроверить все города базы: закрывшиеся спрячутся, контакты обновятся">Обновить базу</button>
     <button id="ping-btn" type="button" title="Покажет, отвечают ли серверы карт вашему компьютеру">Проверить связь</button>
   </form>
   <div class="cats" id="cats" role="group" aria-label="Категории заведений"></div>
@@ -3432,6 +3566,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
       <option value="new">Сначала новые</option>
     </select></label>
     <label class="grow">Поиск по названию и адресу<input id="f-text" type="search"></label>
+    <label title="Многие заведения в старой карте уже закрылись. «Подтверждённые» — те, что есть и в свежей базе Overture">Актуальность<select id="f-fresh"><option value="1">Только подтверждённые</option><option value="">Все, вкл. старые</option></select></label>
     <label>Ниша<select id="f-cat"><option value="">Как в поиске</option><option value="all">Все ниши</option></select></label>
     <label>Контакты<select id="f-contact"><option value="">Любые</option><option value="any">Есть хоть какой-то</option><option value="phone">Есть телефон</option><option value="insta">Есть Instagram</option></select></label>
     <label class="check"><input id="f-chain" type="checkbox" checked> Скрыть сети</label>
@@ -3583,7 +3718,7 @@ function uiState() {
   return {
     cats: [...document.querySelectorAll('[data-cat]')].filter((c) => c.checked).map((c) => c.dataset.cat),
     city: $('#city').value, site: $('#f-site').value, sort: $('#f-sort').value,
-    contact: $('#f-contact').value, chain: $('#f-chain').checked, tab, niche: $('#f-cat').value
+    contact: $('#f-contact').value, chain: $('#f-chain').checked, tab, niche: $('#f-cat').value, fresh: $('#f-fresh').value
   };
 }
 function saveUi() { api('/api/settings', { ui: JSON.stringify(uiState()) }).catch(() => {}); }
@@ -3591,7 +3726,7 @@ function saveUi() { api('/api/settings', { ui: JSON.stringify(uiState()) }).catc
 function filterParams() {
   return { tab, site: $('#f-site').value, status: $('#f-status').value, city: $('#f-city').value,
     text: $('#f-text').value.trim(), contact: $('#f-contact').value, chain: $('#f-chain').checked ? 1 : 0,
-    hidden: $('#f-hidden').checked ? 1 : 0, sort: $('#f-sort').value, cats: nicheParam() };
+    hidden: $('#f-hidden').checked ? 1 : 0, sort: $('#f-sort').value, cats: nicheParam(), fresh: $('#f-fresh').value };
 }
 // Какие ниши показывать: «как в поиске» — отмеченные галочками в поиске, или выбранная одна / все.
 function nicheParam() {
@@ -3693,7 +3828,10 @@ function render() {
       el('td', null,
         el('div', { text: p.name, style: 'font-weight:700;text-decoration:underline;text-underline-offset:3px' }),
         el('div', { class: 'muted', text: [p.kind, p.address, p.city].filter(Boolean).join(' · ') }),
-        p.chain ? el('span', { class: 'tag', text: 'сеть' }) : null),
+        p.chain ? el('span', { class: 'tag', text: 'сеть' }) : null,
+        p.hidden_why === 'закрылось' ? el('span', { class: 'tag bad', text: 'закрылось' }) : null,
+        p.hidden_why !== 'закрылось' && (p.ov_conf || 0) < .5 ? el('span', { class: 'tag', title: 'Нет в свежей базе Overture — возможно, уже закрыто', text: 'не подтверждено' }) : null,
+        p.status !== 'new' && p.marked_at ? el('div', { class: 'muted', style: 'font-size:12px', text: 'в базе с ' + new Date(p.marked_at).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }) }) : null),
       contacts, siteCell(p), el('td', { 'data-l': 'Статус' }, sel), el('td', { 'data-l': 'Заметка' }, note),
       el('td', null, el('div', { style: 'display:flex;flex-direction:column;gap:6px;min-width:146px' },
         el('a', { class: 'mini', href: 'https://www.google.com/search?q=' + q, target: '_blank', rel: 'noopener noreferrer', text: 'Найти в Google' }),
@@ -4004,7 +4142,7 @@ async function refresh() {
     ready = true; statuses = s.statuses; cats = s.categories; me = s.me;
     if (me) {
       $('#me').hidden = false; $('#me-login').textContent = me.login;
-      if (me.owner) initUsers();
+      if (me.owner) { initUsers(); $('#refresh-btn').hidden = false; }
       initDock();
       if (me.owner && me.invite) { $('#invite-line').hidden = false; $('#invite-line').textContent = 'Код приглашения для друзей: ' + me.invite; }
       $('#job-msg').textContent = 'Выберите категории, введите город и нажмите «Найти заведения».';
@@ -4021,6 +4159,7 @@ async function refresh() {
       $('#f-contact').value = saved.contact || ''; $('#f-chain').checked = saved.chain !== false;
       tab = saved.tab === 'base' ? 'base' : 'new';
       if (saved.niche) $('#f-cat').value = saved.niche;
+      if (saved.fresh !== undefined) $('#f-fresh').value = saved.fresh;
     }
   }
   const j = s.job, pct = j.total ? Math.round(100 * j.done / j.total) : 0;
@@ -4068,6 +4207,7 @@ $('#check-btn').addEventListener('click', () => act(async () => {
   toast('Ищу сайты и проверяю их. Это самая долгая часть, можно остановить в любой момент.');
 }));
 $('#stop-btn').addEventListener('click', () => act(async () => { await api('/api/stop', {}); toast('Остановлено'); }));
+$('#refresh-btn').addEventListener('click', () => act(async () => { await api('/api/refresh', {}); toast('Обновляю базу: перепроверяю все города'); }));
 $('#ping-btn').addEventListener('click', () => act(async () => { await api('/api/ping', {}); toast('Проверяю связь с серверами карт'); }));
 $('#csv-btn').addEventListener('click', () => act(async () => {
   if (!total) throw new Error('Показывать нечего: измените фильтры.');
@@ -4135,7 +4275,7 @@ function updTabs() {
   for (const [id, k] of [['#tab-new', 'new'], ['#tab-base', 'base']]) { $(id).classList.toggle('main', tab === k); $(id).setAttribute('aria-pressed', String(tab === k)); }
 }
 for (const [id, k] of [['#tab-new', 'new'], ['#tab-base', 'base']]) $(id).addEventListener('click', () => { tab = k; places = []; updTabs(); reload(); saveUi(); });
-for (const id of ['#f-site', '#f-status', '#f-chain', '#f-city', '#f-sort', '#f-contact', '#f-hidden', '#f-cat']) {
+for (const id of ['#f-site', '#f-status', '#f-chain', '#f-city', '#f-sort', '#f-contact', '#f-hidden', '#f-cat', '#f-fresh']) {
   $(id).addEventListener('change', () => { places = []; reload(); saveUi(); });
 }
 $('#f-text').addEventListener('input', () => { clearTimeout(textTimer); textTimer = setTimeout(() => { places = []; reload(); }, 300); });
@@ -4960,6 +5100,8 @@ def main():
     url = "http://%s:%d" % (HOST, PORT)
     print("Zorko запущен: %s" % url)
     print("Не закрывайте это окно, пока работаете. Чтобы выйти, нажмите Ctrl+C или закройте окно.")
+    if AUTH:
+        threading.Thread(target=auto_refresh, daemon=True).start()
     if "--no-browser" not in sys.argv:
         threading.Timer(0.8, webbrowser.open, args=(url,)).start()
     try:
