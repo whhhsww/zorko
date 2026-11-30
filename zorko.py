@@ -3179,30 +3179,77 @@ tick();
     }
     return b;
   }
+  // Настоящий дождь — это не ровный шум, а тысячи отдельных капель: короткие щелчки
+  // ударов, иногда «буль» капли о воду, и всё это разбросано по левому и правому уху.
+  // Собираем такой дождь один раз в стерео-запись на несколько секунд и крутим по кругу.
+  function rainBuf(sec, rate, seedShift) {
+    const sr = AC.sampleRate, len = Math.floor(sr * sec), b = AC.createBuffer(2, len, sr);
+    const ch = [b.getChannelData(0), b.getChannelData(1)];
+    for (const d of ch) {  // тихая «подложка» — розовый шум, у каждого уха свой
+      let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        b0 = .99886 * b0 + w * .0555179; b1 = .99332 * b1 + w * .0750759; b2 = .969 * b2 + w * .153852;
+        b3 = .8665 * b3 + w * .3104856; b4 = .55 * b4 + w * .5329522; b5 = -.7616 * b5 - w * .016898;
+        d[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * .5362) * .03; b6 = w * .115926;
+      }
+    }
+    const L = ch[0], R = ch[1], n = Math.floor(sec * rate);
+    for (let k = 0; k < n; k++) {
+      const t0 = Math.floor(Math.random() * len), pan = Math.random();
+      const amp = Math.pow(Math.random(), 2.6) * .8 + .015;  // много тихих далёких капель и редкие близкие
+      const gl = Math.sqrt(1 - pan) * amp, gr = Math.sqrt(pan) * amp;
+      if (Math.random() < .86) {
+        // удар капли: очень короткий щелчок с мгновенным затуханием
+        const tau = sr * rnd(.00025, .0018), m = Math.ceil(tau * 6);
+        let prev = 0, lp = 0;
+        const bright = rnd(.35, .8);
+        for (let i = 0; i < m; i++) {
+          const w = Math.random() * 2 - 1, hp = w - prev; prev = w;
+          lp += (hp - lp) * bright;
+          const v = lp * Math.exp(-i / tau) * .55, j = (t0 + i) % len;
+          L[j] += v * gl; R[j] += v * gr;
+        }
+      } else {
+        // капля в лужу: тон, который чуть поднимается вверх и гаснет за несколько миллисекунд
+        const f0 = rnd(900, 3800), tau = sr * rnd(.0025, .009), m = Math.ceil(tau * 5), up = rnd(8000, 30000);
+        let ph = 0;
+        for (let i = 0; i < m; i++) {
+          ph += 6.2832 * (f0 + up * i / sr) / sr;
+          const v = Math.sin(ph) * Math.exp(-i / tau) * .16 * (1 - Math.exp(-i / 12)), j = (t0 + i) % len;
+          L[j] += v * gl; R[j] += v * gr;
+        }
+      }
+    }
+    return b;
+  }
   function audioInit() {
     if (AC) return;
     const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
     AC = new C(); rainGain = AC.createGain(); rainGain.gain.value = 0; rainGain.connect(AC.destination);
     brownBuf = noiseBuf('brown');
-    // мягкий шелест дождя: розовый шум без верхов, как дождь за окном
-    const hiss = AC.createBufferSource(); hiss.buffer = noiseBuf('pink'); hiss.loop = true;
-    const hp = AC.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 220;
-    const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 1900; lp.Q.value = .4;
-    const g1 = AC.createGain(); g1.gain.value = .7;
-    hiss.connect(hp); hp.connect(lp); lp.connect(g1); g1.connect(rainGain);
-    // и низкий ровный гул ливня
+    // общий «тон» дождя: убираем самый низ и самые резкие верха
+    const hp = AC.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 140;
+    const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 7500; lp.Q.value = .5;
+    hp.connect(lp); lp.connect(rainGain);
+    // два слоя капель разной длины: вместе они повторяются очень нескоро
+    for (const [sec, rate, gain, speed] of [[9.3, 420, .9, 1], [12.7, 260, .65, .94]]) {
+      const src = AC.createBufferSource(); src.buffer = rainBuf(sec, rate); src.loop = true; src.playbackRate.value = speed;
+      const g = AC.createGain(); g.gain.value = gain;
+      src.connect(g); g.connect(hp); src.start(0, rnd(0, sec));
+    }
+    // далёкий низкий гул ливня, совсем тихо
     const body = AC.createBufferSource(); body.buffer = brownBuf; body.loop = true;
-    const lp2 = AC.createBiquadFilter(); lp2.type = 'lowpass'; lp2.frequency.value = 520;
-    const g2 = AC.createGain(); g2.gain.value = .5;
-    body.connect(lp2); lp2.connect(g2); g2.connect(rainGain);
-    hiss.start(); body.start();
+    const lp2 = AC.createBiquadFilter(); lp2.type = 'lowpass'; lp2.frequency.value = 380;
+    const g2 = AC.createGain(); g2.gain.value = .22;
+    body.connect(lp2); lp2.connect(g2); g2.connect(rainGain); body.start();
   }
   function audioSync() {
     const want = THEME === 'storm' && vol > 0 && !document.hidden;
     if (want) audioInit();
     if (!AC) return;
     if (want && AC.state === 'suspended') AC.resume().catch(() => {});
-    rainGain.gain.setTargetAtTime(want ? .09 * loud() : 0, AC.currentTime, .5);
+    rainGain.gain.setTargetAtTime(want ? .32 * loud() : 0, AC.currentTime, .5);
   }
   function thunder() {
     if (!AC || THEME !== 'storm' || !vol || AC.state !== 'running') return;
