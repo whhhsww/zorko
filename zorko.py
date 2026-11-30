@@ -377,7 +377,7 @@ def list_filter(q, uid=0):
     if AUTH:
         conds.append(MINE_SQL % int(uid))
     if q.get("hidden") != "1":
-        conds.append("(hidden=0 OR (hidden_why='закрылось' AND status<>'new'))")
+        conds.append("(hidden=0 OR (hidden_why IN ('закрылось','закрыто (отметка)') AND status<>'new'))")
     if q.get("chain") == "1":
         conds.append("chain=0")
     contact = q.get("contact", "")
@@ -410,9 +410,11 @@ def list_filter(q, uid=0):
         tab_conds.append("status<>'new'")
     elif q.get("tab", "new") == "new":
         tab_conds.append("status='new'")
-    if q.get("fresh") == "1":  # только подтверждённые: есть в Overture с уверенностью от 50 %
+    # Актуальность по уверенности Overture: у заброшенных страниц (последний пост в 2017-м) она низкая
+    level = {"2": .7, "1": .5}.get(q.get("fresh") or "")
+    if level:
         for lst in (tab_conds, conds):
-            lst.append("coalesce(ov_conf,0)>=0.5")
+            lst.append("coalesce(ov_conf,0)>=%.2f" % level)
     niches = [c for c in (q.get("cats") or "").split(",") if c in CATEGORY_KEYS]
     if q.get("cats") and q.get("cats") != "all":
         mark = "cat IN (%s)" % ",".join("?" * len(niches)) if niches else "1=0"
@@ -3120,6 +3122,16 @@ class Handler(BaseHTTPRequestHandler):
                     save_plans(data.get("plans"))
                 self.reply(200, {"ok": True})
                 return
+            if path == "/api/closed":
+                place_id = str(data.get("id", ""))
+                with DB_LOCK, db() as con:
+                    if data.get("closed"):
+                        con.execute("UPDATE places SET hidden=1, hidden_why='закрыто (отметка)' WHERE id=?", (place_id,))
+                    else:
+                        con.execute("UPDATE places SET hidden=0, hidden_why='' WHERE id=? AND hidden_why IN ('закрылось','закрыто (отметка)')", (place_id,))
+                bump()
+                self.reply(200, {"ok": True, "rev": REV[0]})
+                return
             if path == "/api/user-block":
                 if not (AUTH and uid == 1):
                     raise ValueError("Только владелец может закрывать доступ.")
@@ -3366,6 +3378,7 @@ a.mini{display:inline-block;border:1px solid var(--line2);border-radius:var(--r)
   transition:border-color .2s,color .2s,background-color .2s}
 a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rgba(var(--acc-rgb),.07)}
 .hdr-r{display:flex;align-items:center;gap:14px}
+td button.warn{border-color:rgba(255,107,107,.4);color:var(--bad)}
 a.mini.dead{text-decoration:line-through;opacity:.5;border-style:dashed}
 a.mini.live:after{content:" ✓";color:var(--good)}
 .pl{display:inline-block;font:700 10px/1 var(--mono);letter-spacing:.09em;padding:4px 7px;border-radius:5px;vertical-align:middle;margin-left:6px;border:0;min-height:0;white-space:nowrap}
@@ -3678,7 +3691,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
       <option value="new">Сначала новые</option>
     </select></label>
     <label class="grow">Поиск по названию и адресу<input id="f-text" type="search"></label>
-    <label title="Многие заведения в старой карте уже закрылись. «Подтверждённые» — те, что есть и в свежей базе Overture">Актуальность<select id="f-fresh"><option value="1">Только подтверждённые</option><option value="">Все, вкл. старые</option></select></label>
+    <label title="Многие заведения в старой карте уже закрылись. «Подтверждённые» — те, что есть и в свежей базе Overture">Актуальность<select id="f-fresh"><option value="2">Самые надёжные</option><option value="1">Подтверждённые</option><option value="">Все, вкл. старые</option></select></label>
     <label>Ниша<select id="f-cat"><option value="">Как в поиске</option><option value="all">Все ниши</option></select></label>
     <label>Контакты<select id="f-contact"><option value="">Любые</option><option value="any">Есть хоть какой-то</option><option value="phone">Есть телефон</option><option value="insta">Есть Instagram</option></select></label>
     <label class="check"><input id="f-chain" type="checkbox" checked> Скрыть сети</label>
@@ -3830,7 +3843,7 @@ function uiState() {
   return {
     cats: [...document.querySelectorAll('[data-cat]')].filter((c) => c.checked).map((c) => c.dataset.cat),
     city: $('#city').value, site: $('#f-site').value, sort: $('#f-sort').value,
-    contact: $('#f-contact').value, chain: $('#f-chain').checked, tab, niche: $('#f-cat').value, fresh: $('#f-fresh').value
+    contact: $('#f-contact').value, chain: $('#f-chain').checked, tab, niche: $('#f-cat').value, fresh2: $('#f-fresh').value
   };
 }
 function saveUi() { api('/api/settings', { ui: JSON.stringify(uiState()) }).catch(() => {}); }
@@ -3923,6 +3936,14 @@ async function hide(ids, on) {
   try { const j = await api('/api/hide', { ids, hide: on }); rev = j.rev; await loadPlaces(false); toast(on ? 'Скрыто' : 'Возвращено'); }
   catch (e) { showError(e); }
 }
+const isClosed = (p) => p.hidden_why === 'закрылось' || p.hidden_why === 'закрыто (отметка)';
+async function markClosed(p, on) {
+  try {
+    await api('/api/closed', { id: p.id, closed: on });
+    toast(on ? '«' + p.name + '» отмечено закрытым — у всех уберётся из «Новых»' : '«' + p.name + '» снова в работе');
+    await loadPlaces(false);
+  } catch (e) { showError(e); }
+}
 function render() {
   const list = places, body = $('#rows');
   body.replaceChildren();
@@ -3946,15 +3967,18 @@ function render() {
         el('div', { text: p.name, style: 'font-weight:700;text-decoration:underline;text-underline-offset:3px' }),
         el('div', { class: 'muted', text: [p.kind, p.address, p.city].filter(Boolean).join(' · ') }),
         p.chain ? el('span', { class: 'tag', text: 'сеть' }) : null,
-        p.hidden_why === 'закрылось' ? el('span', { class: 'tag bad', text: 'закрылось' }) : null,
-        p.hidden_why !== 'закрылось' && (p.ov_conf || 0) < .5 ? el('span', { class: 'tag', title: 'Нет в свежей базе Overture — возможно, уже закрыто', text: 'не подтверждено' }) : null,
+        isClosed(p) ? el('span', { class: 'tag bad', text: p.hidden_why === 'закрылось' ? 'закрылось' : 'отмечено: закрыто' }) : null,
+        !isClosed(p) && (p.ov_conf || 0) < .7 ? el('span', { class: 'tag', title: 'Надёжность по свежей базе Overture: насколько вероятно, что заведение работает',
+          text: (p.ov_conf || 0) < .05 ? 'не подтверждено' : 'надёжность ' + Math.round(p.ov_conf * 100) + '%' }) : null,
         p.status !== 'new' && p.marked_at ? el('div', { class: 'muted', style: 'font-size:12px', text: 'в базе с ' + new Date(p.marked_at).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }) }) : null),
       contacts, siteCell(p), el('td', { 'data-l': 'Статус' }, sel), el('td', { 'data-l': 'Заметка' }, note),
       el('td', null, el('div', { style: 'display:flex;flex-direction:column;gap:6px;min-width:146px' },
         el('a', { class: 'mini', href: 'https://www.google.com/search?q=' + q, target: '_blank', rel: 'noopener noreferrer', text: 'Найти в Google' }),
         el('a', { class: 'mini', href: p.map || ('https://www.openstreetmap.org/' + encodeURI(p.id)), target: '_blank', rel: 'noopener noreferrer', text: 'На карте' }),
         el('button', { type: 'button', text: 'У них есть сайт', onclick: () => askSite(p) }),
-        el('button', { type: 'button', text: p.hidden ? 'Вернуть' : 'Скрыть', onclick: () => hide([p.id], !p.hidden) }))));
+        el('button', { type: 'button', text: p.hidden ? 'Вернуть' : 'Скрыть', onclick: () => hide([p.id], !p.hidden) }),
+        el('button', { type: 'button', class: isClosed(p) ? '' : 'warn', title: 'Заведение больше не работает — уберётся из «Новых» у всех',
+          text: isClosed(p) ? 'Работает' : 'Закрылось', onclick: () => markClosed(p, !isClosed(p)) }))));
     body.append(row);
   }
   updTabs();
@@ -4276,7 +4300,7 @@ async function refresh() {
       $('#f-contact').value = saved.contact || ''; $('#f-chain').checked = saved.chain !== false;
       tab = saved.tab === 'base' ? 'base' : 'new';
       if (saved.niche) $('#f-cat').value = saved.niche;
-      if (saved.fresh !== undefined) $('#f-fresh').value = saved.fresh;
+      if (saved.fresh2 !== undefined) $('#f-fresh').value = saved.fresh2;
     }
   }
   const j = s.job, pct = j.total ? Math.round(100 * j.done / j.total) : 0;
