@@ -14,6 +14,7 @@
 """
 import csv
 import datetime
+import difflib
 import hashlib
 import hmac
 import html as html_lib
@@ -221,6 +222,7 @@ def db():
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA synchronous=NORMAL")  # вместе с WAL: запись в разы быстрее и так же надёжно
     con.execute("PRAGMA cache_size=-32000")   # 32 МБ кэша на соединение
+    con.create_function("lc", 1, lambda v: (v or "").lower(), deterministic=True)  # lower() для кириллицы
     return con
 
 
@@ -235,6 +237,7 @@ COLUMNS = [
     ("wikidata", "TEXT DEFAULT ''"), ("cc", "TEXT DEFAULT ''"), ("hidden", "INTEGER DEFAULT 0"),
     ("instagram", "TEXT DEFAULT ''"), ("insta_at", "TEXT"),
     ("hidden_why", "TEXT DEFAULT ''"),
+    ("ov_id", "TEXT DEFAULT ''"),  # совпавшая запись из Overture Maps
 ]
 
 
@@ -297,7 +300,62 @@ OWN_COLS = ("status", "note", "hidden", "hidden_why")
 # Поля, которые нужны окну для списка: координаты, часы и служебное не гоняем — список в разы легче.
 LIST_FIELDS = ("id", "name", "kind", "address", "city", "phone", "email", "socials", "site", "site_state", "issues",
                "status", "note", "hidden", "hidden_why", "instagram", "chain", "score", "found_how", "found_at",
-               "checked_at", "searched_at")
+               "checked_at", "searched_at", "map")
+
+
+def map_link(row):
+    if str(row["id"]).startswith("ov/"):
+        return "https://www.google.com/maps/search/?api=1&query=%s,%s" % (row["lat"], row["lon"])
+    return "https://www.openstreetmap.org/" + row["id"]
+
+
+def list_filter(q):
+    """Фильтры списка из окна -> условия SQL. Отдельно — условия без вкладки (для счётчиков вкладок)."""
+    conds, args = [], []
+    if q.get("hidden") != "1":
+        conds.append("hidden=0")
+    if q.get("chain") == "1":
+        conds.append("chain=0")
+    contact = q.get("contact", "")
+    if contact == "phone":
+        conds.append("coalesce(phone,'')<>''")
+    elif contact == "any":
+        conds.append("(coalesce(phone,'')<>'' OR coalesce(email,'')<>'' OR coalesce(socials,'')<>'' OR coalesce(instagram,'')<>'')")
+    elif contact == "insta":
+        conds.append("(coalesce(instagram,'')<>'' OR socials LIKE '%instagram%')")
+    if q.get("city"):
+        conds.append("city=?")
+        args.append(q["city"])
+    site = q.get("site", "lead")
+    if site == "lead":
+        conds.append("site_state IN ('none','social')")
+    elif site in ("none", "social", "found", "site"):
+        conds.append("site_state=?")
+        args.append(site)
+    elif site == "bad":
+        conds.append("coalesce(issues,'[]') NOT IN ('', '[]')")
+    text = (q.get("text") or "").strip().lower().replace("%", "").replace("_", "")
+    if text:
+        conds.append("lc(name || ' ' || coalesce(address,'') || ' ' || coalesce(city,'') || ' ' || coalesce(phone,'')) LIKE ?")
+        args.append("%" + text + "%")
+    tab_conds, tab_args = list(conds), list(args)
+    if q.get("status"):
+        tab_conds.append("status=?")
+        tab_args.append(q["status"])
+    elif q.get("tab") == "base":
+        tab_conds.append("status<>'new'")
+    elif q.get("tab", "new") == "new":
+        tab_conds.append("status='new'")
+    order = {"name": "lc(name)", "city": "city, score DESC", "new": "found_at DESC, score DESC"}.get(
+        q.get("sort"), "score DESC, lc(name)")
+    return tab_conds, tab_args, conds, args, order
+
+
+def list_ids(uid, q):
+    conds, args, _, _, order = list_filter(q)
+    where = (" WHERE " + " AND ".join(conds)) if conds else ""
+    with db() as con:
+        return set(r[0] for r in con.execute("SELECT id FROM (" + PLACE_SELECT + ")" + where, [uid] + args))
 PLACE_SELECT = ("SELECT p.id, " + ", ".join("p." + c for c, _ in COLUMNS if c not in OWN_COLS) +
                 """, COALESCE(m.status, 'new') AS status, COALESCE(m.note, '') AS note,
     CASE WHEN m.hidden=1 THEN 1 WHEN m.hidden=-1 THEN 0 ELSE p.hidden END AS hidden,
@@ -1405,6 +1463,230 @@ def _job_wrapper(token, target, *args):
         setj(token, running=False)
 
 
+# ---------- Overture Maps: вторая, большая база заведений ----------
+# На сервере лежит выгрузка открытого набора Overture Maps (CDLA-Permissive-2.0) по Украине:
+# ~330 тыс. заведений, у большинства телефон, соцсети, часто почта. При поиске города Zorko
+# берёт и карту OSM, и эту базу: совпавшие заведения дополняет контактами, новые добавляет.
+OV_DB = os.environ.get("ZORKO_OV", "/srv/ov/ov.db")
+OV_MIN_CONF = 0.4  # ниже — часто мусор и закрытые места
+OV_SKIP = {"government", "worship", "church", "mosque", "synagogue", "temple", "park", "historic", "monument",
+           "landmark", "cemetery", "military", "atm", "bank", "credit", "public", "community", "political",
+           "embassy", "police", "fire", "station", "transportation", "airport", "parking", "gas", "fuel",
+           "university", "college", "hospital", "structure", "natural", "beach", "mountain", "river", "lake",
+           "plaza", "bridge", "residential", "library", "charging", "utility", "courthouse", "prison", "office_building"}
+OV_RULES = [
+    ("beauty", {"beauty", "salon", "barber", "barbershop", "hair", "hairdresser", "nail", "nails", "spa", "massage",
+                "tattoo", "cosmetic", "cosmetics", "makeup", "eyelash", "brow", "tanning", "manicure", "piercing"}),
+    ("food", {"restaurant", "cafe", "coffee", "bar", "pub", "bakery", "eatery", "food", "pizza", "pizzeria", "sushi",
+              "burger", "dessert", "tea", "brewery", "winery", "catering", "confectionery", "butcher", "diner",
+              "bistro", "canteen", "grill", "steakhouse", "gastropub", "shawarma", "kebab", "doner", "ice"}),
+    ("auto", {"automotive", "car", "cars", "tire", "tires", "motorcycle", "vehicle", "truck", "auto"}),
+    ("med", {"dental", "dentist", "clinic", "doctor", "medical", "health", "pharmacy", "veterinarian", "veterinary",
+             "optometrist", "optician", "laboratory", "physiotherapy", "psychologist", "therapist", "chiropractor"}),
+    ("stay", {"hotel", "lodging", "hostel", "motel", "resort", "inn", "apartments", "guest", "vacation"}),
+    ("sport", {"gym", "fitness", "sport", "sports", "yoga", "pilates", "dance", "martial", "boxing", "swimming",
+               "climbing", "bowling", "golf", "tennis"}),
+    ("edu", {"school", "education", "learning", "tutor", "tutoring", "kindergarten", "preschool", "daycare",
+             "language", "training", "childcare"}),
+    ("fun", {"entertainment", "nightclub", "cinema", "karaoke", "escape", "arcade", "amusement", "theater", "theatre",
+             "billiard", "billiards", "hookah", "game", "games"}),
+    ("office", {"professional", "real", "estate", "lawyer", "legal", "accountant", "accounting", "insurance",
+                "advertising", "marketing", "agency", "consultant", "consulting", "notary", "architect", "software",
+                "corporate", "financial", "employment"}),
+    ("service", {"service", "repair", "laundry", "cleaning", "florist", "flowers", "photographer", "photography",
+                 "printing", "travel", "event", "party", "wedding", "moving", "storage", "tailor", "locksmith", "pet",
+                 "funeral"}),
+    ("shops", {"store", "shop", "shopping", "retail", "market", "boutique", "supermarket"}),
+]
+OV_KIND = {
+    "restaurant": "ресторан", "cafe": "кафе", "coffee_shop": "кофейня", "bar": "бар", "pub": "паб",
+    "bakery": "пекарня", "casual_eatery": "закусочная", "fast_food_restaurant": "фастфуд", "pizzaria": "пиццерия",
+    "pizza_restaurant": "пиццерия", "sushi_restaurant": "суши", "dessert_shop": "десерты", "food_and_beverage_store": "продукты",
+    "personal_or_beauty_service": "салон красоты", "beauty_salon": "салон красоты", "hair_salon": "парикмахерская",
+    "barber_shop": "барбершоп", "nail_salon": "маникюр", "spa": "спа", "massage": "массаж", "tattoo_parlor": "тату",
+    "automotive_service": "автосервис", "car_dealer": "автосалон", "auto_parts_store": "автозапчасти", "car_wash": "автомойка",
+    "tire_shop": "шины", "dental_clinic": "стоматология", "clinic": "клиника", "doctor": "врач", "medical_center": "медцентр",
+    "pharmacy_and_drug_store": "аптека", "pharmacy": "аптека", "veterinarian": "ветеринар", "optician": "оптика",
+    "hotel": "гостиница", "lodging": "жильё", "hostel": "хостел", "guest_house": "гостевой дом", "resort": "курорт",
+    "gym": "спортзал", "sport_or_fitness_facility": "спорт", "fitness_center": "фитнес", "yoga_studio": "йога",
+    "dance_school": "танцы", "specialty_school": "курсы", "language_school": "языковая школа", "kindergarten": "детский сад",
+    "driving_school": "автошкола", "education": "обучение", "place_of_learning": "обучение",
+    "professional_service": "услуги", "real_estate_service": "недвижимость", "real_estate_agent": "недвижимость",
+    "lawyer": "юрист", "legal_service": "юрист", "accountant": "бухгалтер", "insurance_agency": "страхование",
+    "financial_service": "финансы", "advertising_agency": "реклама", "marketing_agency": "маркетинг",
+    "corporate_or_business_office": "офис", "travel_service": "туризм", "travel_agency": "турагентство",
+    "event_or_party_service": "праздники", "home_service": "услуги для дома", "technical_service": "техсервис",
+    "wellness_service": "оздоровление", "photographer": "фотограф", "florist": "цветы", "laundry": "прачечная",
+    "fashion_and_apparel_store": "одежда", "clothing_store": "одежда", "shoe_store": "обувь",
+    "hardware_home_and_garden_store": "дом и сад", "electronics_store": "электроника", "furniture_store": "мебель",
+    "jewelry_store": "ювелирный", "flower_shop": "цветы", "pet_store": "зоомагазин", "shopping": "магазин",
+    "convenience_store": "продукты", "grocery_store": "продукты", "supermarket": "супермаркет",
+    "cosmetics_store": "косметика", "book_store": "книги", "toy_store": "игрушки", "sporting_goods_store": "спорттовары",
+    "nightclub": "ночной клуб", "karaoke": "караоке", "cinema": "кино", "escape_room": "квест", "hookah_bar": "кальянная",
+    "entertainment": "развлечения", "arts_and_entertainment": "развлечения", "manufacturer": "производство",
+}
+
+
+def ov_category(cat, hier):
+    """Категория Overture -> ключ категории Zorko (food, beauty ...) или None, если это не бизнес."""
+    words = set(re.split(r"[>_\s]+", ((cat or "") + ">" + (hier or "")).lower())) - {""}
+    if not words or set(re.split(r"[_\s]+", (cat or "").lower())) & OV_SKIP:
+        return None
+    for key, vocab in OV_RULES:
+        if words & vocab:
+            return key
+    return None
+
+
+def phone9(value):
+    digits = re.sub(r"\D", "", (value or "").split(";")[0].split("|")[0])
+    return digits[-9:] if len(digits) >= 9 else ""
+
+
+def tkey(name):
+    return re.sub(r"[^a-z0-9]", "", translit(name or ""))
+
+
+def same_name(a, b):
+    """Названия одного места: «Піца Ветерано» и «Pizza Veterano» сравниваем латиницей."""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if min(len(a), len(b)) >= 5 and (a in b or b in a):
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= .82
+
+
+def ov_rows(box):
+    if not os.path.exists(OV_DB):
+        return []
+    s, w, n, e = box
+    con = sqlite3.connect("file:%s?mode=ro" % OV_DB, uri=True, timeout=30)
+    con.row_factory = sqlite3.Row
+    try:
+        return con.execute("SELECT * FROM ov WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ? AND confidence>=?",
+                           (s, n, w, e, OV_MIN_CONF)).fetchall()
+    finally:
+        con.close()
+
+
+def ov_place(r, city, cc):
+    webs = [u.strip() for u in (r["websites"] or "").split("|") if u.strip()]
+    links = [u.strip() for u in (r["socials"] or "").split("|") if u.strip()] + [u for u in webs if is_social(u)]
+    site = next((u for u in webs if not is_social(u)), "")
+    socials, insta = [], ""
+    for url in links:
+        host = host_of(url)
+        key = ("instagram" if "instagram" in host else "facebook" if ("facebook" in host or host.startswith("fb.")) else
+               "telegram" if ("t.me" in host or "telegram" in host) else "tiktok" if "tiktok" in host else
+               "youtube" if "youtu" in host else "whatsapp" if "wa.me" in host else host)
+        if key == "instagram" and not insta:
+            insta = instagram_handle(url)
+        if key and not any(x.startswith(key + ":") for x in socials):
+            socials.append("%s: %s" % (key, url))
+    phone = (r["phones"] or "").split("|")[0].strip()
+    email = (r["emails"] or "").split("|")[0].strip()
+    state = site_state(site) if site else ("social" if socials else "none")
+    cat = r["cat"] or ""
+    return {"id": "ov/" + r["id"], "name": (r["name"] or "").strip()[:160],
+            "kind": OV_KIND.get(cat, cat.replace("_", " ")), "lat": r["lat"], "lon": r["lon"],
+            "address": (r["addr"] or "").strip()[:200], "city": city, "cc": (r["country"] or cc or "").lower(),
+            "phone": phone, "email": email, "website": site, "socials": "; ".join(socials), "hours": "",
+            "chain": 1 if r["brand"] else 0, "site_state": state, "instagram": insta, "wikidata": "",
+            "ov_id": r["id"]}
+
+
+def ov_enrich(con, o, p):
+    """Совпавшему заведению из карты добавляем то, чего у него не было: телефон, почту, соцсети, сайт."""
+    upd = {}
+    if not o["phone"] and p["phone"]:
+        upd["phone"] = p["phone"]
+    if not o["email"] and p["email"]:
+        upd["email"] = p["email"]
+    have = o["socials"] or ""
+    extra = [x for x in (p["socials"].split("; ") if p["socials"] else []) if x.split(":")[0] + ":" not in have]
+    if extra:
+        upd["socials"] = "; ".join([x for x in [have] + extra if x])
+    if not o["instagram"] and p["instagram"]:
+        upd["instagram"] = p["instagram"]
+    if p["website"] and not o["website"] and not o["found_site"]:
+        upd.update(found_site=p["website"], found_how="из Overture", site_state="found", checked_at=None)
+    elif o["site_state"] == "none" and (upd.get("socials") or p["socials"]):
+        upd["site_state"] = "social"
+    if o["ov_id"] != p["ov_id"]:
+        upd["ov_id"] = p["ov_id"]
+    if not upd:
+        return False
+    merged = dict(o)
+    merged.update(upd)
+    upd["score"] = score_place(merged)
+    con.execute("UPDATE places SET " + ", ".join(k + "=?" for k in upd) + " WHERE id=?",
+                list(upd.values()) + [o["id"]])
+    return True
+
+
+def merge_overture(box, city, cc, cat_keys):
+    """Добавляет заведения Overture в границах города. -> (новых, дополнено)."""
+    rows = ov_rows(box)
+    if not rows:
+        return 0, 0
+    keys = set(cat_keys)
+    s, w, n, e = box
+    cell = lambda lat, lon: (int(lat / 0.0015), int(lon / 0.0022))  # клетки ~160 м
+    added = enriched = 0
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    with DB_LOCK, db() as con:
+        old = [dict(r) for r in con.execute(
+            "SELECT id, name, lat, lon, phone, email, website, found_site, socials, instagram, site_state, ov_id, "
+            "address, chain, issues FROM places WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
+            (s - .01, n + .01, w - .015, e + .015))]
+        grid, by_phone, by_ov = {}, {}, {}
+        for o in old:
+            o["tk"] = tkey(o["name"])
+            grid.setdefault(cell(o["lat"], o["lon"]), []).append(o)
+            if phone9(o["phone"]):
+                by_phone.setdefault(phone9(o["phone"]), []).append(o)
+            if o["ov_id"]:
+                by_ov[o["ov_id"]] = o
+        for r in rows:
+            if ov_category(r["cat"], r["hier"]) not in keys:
+                continue
+            p = ov_place(r, city, cc)
+            if not (p["phone"] or p["email"] or p["socials"] or p["website"]) or not p["name"]:
+                continue  # написать некуда — такой лид бесполезен
+            match = by_ov.get(r["id"])
+            if not match:
+                tk, (ci, cj) = tkey(p["name"]), cell(p["lat"], p["lon"])
+                for di in (-1, 0, 1):
+                    for dj in (-1, 0, 1):
+                        for o in grid.get((ci + di, cj + dj), ()):
+                            if not match and meters(p["lat"], p["lon"], o["lat"], o["lon"]) < 150 and same_name(tk, o["tk"]):
+                                match = o
+            if not match and phone9(p["phone"]):
+                match = next((o for o in by_phone.get(phone9(p["phone"]), ())
+                              if meters(p["lat"], p["lon"], o["lat"], o["lon"]) < 2000), None)
+            if match:
+                if ov_enrich(con, match, p):
+                    enriched += 1
+                continue
+            p["issues"] = "[]"
+            p["score"] = score_place(p)
+            con.execute("""INSERT OR IGNORE INTO places(id,name,kind,lat,lon,address,city,cc,phone,email,website,
+                socials,hours,chain,site_state,wikidata,instagram,issues,score,status,note,found_at,hidden,hidden_why,ov_id)
+                VALUES(:id,:name,:kind,:lat,:lon,:address,:city,:cc,:phone,:email,:website,:socials,:hours,
+                :chain,:site_state,:wikidata,:instagram,:issues,:score,'new','',:found_at,0,'',:ov_id)""",
+                        dict(p, found_at=now))
+            added += 1
+            o = dict(p, found_site="", tk=tkey(p["name"]))
+            grid.setdefault(cell(p["lat"], p["lon"]), []).append(o)
+            if phone9(p["phone"]):
+                by_phone.setdefault(phone9(p["phone"]), []).append(o)
+            by_ov[r["id"]] = o
+    bump()
+    return added, enriched
+
+
 def run_scan(token, cities, cat_keys, cell_km=0):
     filters, seen = [], set()
     for key, _title, flt in CATEGORIES:
@@ -1418,11 +1700,12 @@ def run_scan(token, cities, cat_keys, cell_km=0):
 
     # Сначала просим весь город одним запросом: так сервер карт нагружается в десятки раз
     # меньше и реже нас ограничивает. Если запрос не прошёл, делим участок на четыре части.
-    tasks = []
+    tasks, city_boxes = [], []
     for i, city in enumerate(cities):
         setj(token, msg="Ищу на карте: %s" % city)
         name, cc, s, n, w, e = geocode(city)
         tasks.append([name, cc, (s, w, n, e), 0])
+        city_boxes.append((name, cc, (s, w, n, e)))
         if i + 1 < len(cities):
             pause(token, 1.2)  # правила бесплатного поиска городов: не чаще раза в секунду
         if not alive(token):
@@ -1477,9 +1760,25 @@ def run_scan(token, cities, cat_keys, cell_km=0):
         i += 1
         setj(token, done=i)
         pause(token, PAUSE_BETWEEN_CELLS)
+    ov_added = ov_more = 0
+    for cname, ccc, cbox in city_boxes:
+        if not alive(token):
+            return
+        setj(token, msg="%s: добавляю заведения и контакты из Overture" % cname)
+        try:
+            a, m = merge_overture(cbox, cname, ccc, cat_keys)
+        except Exception as err:  # вторая база — бонус: её сбой не должен ломать поиск
+            print("overture:", err)
+            a = m = 0
+        ov_added += a
+        ov_more += m
+        added += a
+        setj(token, added=added)
     mark_chains()
     added = max(0, added - dedupe())
     msg = "Готово. Новых заведений: %d" % added
+    if ov_added or ov_more:
+        msg += " (из Overture: %d, дополнено контактов: %d)" % (ov_added, ov_more)
     if failed:
         msg += ", не получилось участков: %d" % failed
     setj(token, msg=msg)
@@ -2000,8 +2299,7 @@ def export_csv(ids=None, uid=0):
                 p["score"], p["name"], p["kind"], p["address"], p["city"], p["phone"], p["email"], p["socials"],
                 p["website"] or p["found_site"], p["found_how"] or ("из карты" if p["website"] else ""),
                 SITE_STATES.get(p["site_state"], ""), "; ".join(json.loads(p["issues"] or "[]")),
-                status_ru.get(p["status"], p["status"]), p["note"], p["hours"],
-                "https://www.openstreetmap.org/" + p["id"])])
+                status_ru.get(p["status"], p["status"]), p["note"], p["hours"], map_link(p))])
     return out.getvalue().encode("utf-8-sig")
 
 
@@ -2113,14 +2411,33 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {"job": job, "rev": REV[0], "stats": stats, "settings": get_settings(uid), "me": me,
                              "categories": [[c[0], c[1]] for c in CATEGORIES], "statuses": STATUSES})
         elif url.path == "/api/places":
+            q = {k: v[0] for k, v in query.items()}
+            conds, args, base, base_args, order = list_filter(q)
+            offset = max(0, int(q.get("offset") or 0))
+            limit = max(1, min(1000, int(q.get("limit") or 200)))
+            inner = "(" + PLACE_SELECT + ")"
+            where = (" WHERE " + " AND ".join(conds)) if conds else ""
+            bwhere = (" WHERE " + " AND ".join(base)) if base else ""
             with db() as con:
-                rows = [dict(r) for r in con.execute(PLACE_SELECT, (uid,))]
+                total = con.execute("SELECT COUNT(*) FROM " + inner + where, [uid] + args).fetchone()[0]
+                rows = [dict(r) for r in con.execute("SELECT * FROM " + inner + where + " ORDER BY " + order +
+                                                     " LIMIT ? OFFSET ?", [uid] + args + [limit, offset])]
+                c = con.execute("SELECT SUM(status='new'), SUM(status<>'new') FROM " + inner + bwhere,
+                                [uid] + base_args).fetchone()
+                cities = None
+                if offset == 0:
+                    cities = [[r[0], r[1]] for r in con.execute(
+                        "SELECT city, COUNT(*) FROM places WHERE hidden=0 AND coalesce(city,'')<>'' "
+                        "GROUP BY city ORDER BY COUNT(*) DESC LIMIT 500")]
             slim = []
             for r in rows:
                 r["issues"] = json.loads(r["issues"] or "[]")
                 r["site"] = r["website"] or r["found_site"] or ""
+                r["map"] = map_link(r)
                 slim.append({k: r[k] for k in LIST_FIELDS})
-            body = json.dumps({"rev": REV[0], "places": slim}, ensure_ascii=False, separators=(",", ":"))
+            body = json.dumps({"rev": REV[0], "places": slim, "total": total, "cities": cities,
+                               "counts": {"new": c[0] or 0, "base": c[1] or 0}},
+                              ensure_ascii=False, separators=(",", ":"))
             self.reply(200, body.encode("utf-8"))
         elif url.path == "/api/draft":
             with db() as con:
@@ -2166,9 +2483,9 @@ class Handler(BaseHTTPRequestHandler):
                            extra={"Set-Cookie": "zs=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"})
                 return
             if path == "/api/export":
-                ids = data.get("ids")
-                self.reply(200, export_csv(set(str(i) for i in ids) if isinstance(ids, list) else None, uid),
-                           "text/csv; charset=utf-8")
+                filt = data.get("filters")
+                ids = list_ids(uid, {k: str(v) for k, v in filt.items()}) if isinstance(filt, dict) else None
+                self.reply(200, export_csv(ids, uid), "text/csv; charset=utf-8")
                 return
             if path == "/api/scan":
                 cities = [c.strip() for c in str(data.get("cities", "")).split(",") if c.strip()]
@@ -2224,9 +2541,9 @@ class Handler(BaseHTTPRequestHandler):
                                         "ON CONFLICT(uid, key) DO UPDATE SET value=excluded.value",
                                         (uid, key, str(data[key])[:4000]))
             elif path == "/api/export-file":
-                ids = data.get("ids")
+                filt = data.get("filters")
                 extra["path"], extra["rows"] = save_csv_file(
-                    set(str(i) for i in ids) if isinstance(ids, list) else None, uid)
+                    list_ids(uid, {k: str(v) for k, v in filt.items()}) if isinstance(filt, dict) else None, uid)
             elif path == "/api/clear":
                 if JOB["running"]:
                     raise ValueError("Сначала остановите текущую задачу.")
@@ -2587,7 +2904,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 
 </main>
 <footer>
-  <div class="row2"><span>Данные карты © участники OpenStreetMap. Zorko ничего никому не отправляет: писать заведениям решаете и пишете вы сами.</span><span class="mono">Zorko · база хранится у вас</span></div>
+  <div class="row2"><span>Данные: © участники OpenStreetMap, Overture Maps Foundation. Zorko ничего никому не отправляет: писать заведениям решаете и пишете вы сами.</span><span class="mono">Zorko · база хранится у вас</span></div>
   <div class="wm" aria-hidden="true">ZORKO</div>
 </footer>
 
@@ -2666,37 +2983,10 @@ function uiState() {
 }
 function saveUi() { api('/api/settings', { ui: JSON.stringify(uiState()) }).catch(() => {}); }
 
-function visible() {
-  const site = $('#f-site').value, st = $('#f-status').value, city = $('#f-city').value;
-  const text = $('#f-text').value.trim().toLowerCase(), hideChains = $('#f-chain').checked;
-  const contact = $('#f-contact').value, withHidden = $('#f-hidden').checked;
-  const list = places.filter((p) => {
-    if (p.hidden && !withHidden) return false;
-    if (hideChains && p.chain) return false;
-    if (contact === 'phone' && !p.phone) return false;
-    if (contact === 'any' && !(p.phone || p.email || p.socials || p.instagram)) return false;
-    if (contact === 'insta' && !(p.instagram || /instagram/i.test(p.socials || ''))) return false;
-    if (!st && tab === 'new' && p.status !== 'new') return false;
-    if (!st && tab === 'base' && p.status === 'new') return false;
-    if (st && p.status !== st) return false;
-    if (city && p.city !== city) return false;
-    if (site === 'lead' && !(p.site_state === 'none' || p.site_state === 'social')) return false;
-    if (site === 'none' && p.site_state !== 'none') return false;
-    if (site === 'social' && p.site_state !== 'social') return false;
-    if (site === 'found' && p.site_state !== 'found') return false;
-    if (site === 'site' && p.site_state !== 'site') return false;
-    if (site === 'bad' && !p.issues.length) return false;
-    if (text && !((p.name + ' ' + p.address + ' ' + p.city).toLowerCase().includes(text))) return false;
-    return true;
-  });
-  const sort = $('#f-sort').value;
-  const by = {
-    score: (a, b) => b.score - a.score || a.name.localeCompare(b.name, 'ru'),
-    name: (a, b) => a.name.localeCompare(b.name, 'ru'),
-    city: (a, b) => (a.city || '').localeCompare(b.city || '', 'ru') || b.score - a.score,
-    new: (a, b) => String(b.found_at || '').localeCompare(String(a.found_at || '')) || b.score - a.score
-  };
-  return list.sort(by[sort] || by.score);
+function filterParams() {
+  return { tab, site: $('#f-site').value, status: $('#f-status').value, city: $('#f-city').value,
+    text: $('#f-text').value.trim(), contact: $('#f-contact').value, chain: $('#f-chain').checked ? 1 : 0,
+    hidden: $('#f-hidden').checked ? 1 : 0, sort: $('#f-sort').value };
 }
 function safeLink(url) {
   const u = /^https?:\/\//i.test(url) ? url : 'http://' + url;
@@ -2766,14 +3056,14 @@ function siteCell(p) {
 }
 function save(p) { api('/api/place', { id: p.id, status: p.status, note: p.note }).then((j) => { rev = j.rev; toast('Сохранено'); }).catch(showError); }
 async function hide(ids, on) {
-  try { const j = await api('/api/hide', { ids, hide: on }); rev = j.rev; for (const p of places) if (ids.includes(p.id)) p.hidden = on ? 1 : 0; render(); toast(on ? 'Скрыто' : 'Возвращено'); }
+  try { const j = await api('/api/hide', { ids, hide: on }); rev = j.rev; await loadPlaces(false); toast(on ? 'Скрыто' : 'Возвращено'); }
   catch (e) { showError(e); }
 }
 function render() {
-  const list = visible(), body = $('#rows');
+  const list = places, body = $('#rows');
   body.replaceChildren();
-  for (const p of list.slice(0, shown)) {
-    const sel = el('select', { 'aria-label': 'Статус: ' + p.name, onchange: (e) => { p.status = e.target.value; save(p); } });
+  for (const p of list) {
+    const sel = el('select', { 'aria-label': 'Статус: ' + p.name, onchange: (e) => moveTo(p, e.target.value) });
     for (const [v, t] of statuses) { const o = el('option', { value: v, text: t }); if (v === p.status) o.selected = true; sel.append(o); }
     const note = el('input', { value: p.note || '', 'aria-label': 'Заметка: ' + p.name, placeholder: 'заметка', onchange: (e) => { p.note = e.target.value; save(p); } });
     const contacts = el('td', { 'data-l': 'Контакты' });
@@ -2795,14 +3085,14 @@ function render() {
       contacts, siteCell(p), el('td', { 'data-l': 'Статус' }, sel), el('td', { 'data-l': 'Заметка' }, note),
       el('td', null, el('div', { style: 'display:flex;flex-direction:column;gap:6px;min-width:146px' },
         el('a', { class: 'mini', href: 'https://www.google.com/search?q=' + q, target: '_blank', rel: 'noopener noreferrer', text: 'Найти в Google' }),
-        el('a', { class: 'mini', href: 'https://www.openstreetmap.org/' + encodeURI(p.id), target: '_blank', rel: 'noopener noreferrer', text: 'На карте' }),
+        el('a', { class: 'mini', href: p.map || ('https://www.openstreetmap.org/' + encodeURI(p.id)), target: '_blank', rel: 'noopener noreferrer', text: 'На карте' }),
         el('button', { type: 'button', text: 'У них есть сайт', onclick: () => askSite(p) }),
         el('button', { type: 'button', text: p.hidden ? 'Вернуть' : 'Скрыть', onclick: () => hide([p.id], !p.hidden) }))));
     body.append(row);
   }
   updTabs();
-  $('#count').textContent = 'Показано ' + Math.min(list.length, shown) + ' из ' + list.length;
-  $('#more-btn').hidden = list.length <= shown;
+  $('#count').textContent = 'Показано ' + list.length.toLocaleString('ru-RU') + ' из ' + total.toLocaleString('ru-RU');
+  $('#more-btn').hidden = list.length >= total;
 }
 let draftPick = 'short';
 async function openDraft(p) {
@@ -2829,14 +3119,29 @@ async function openDraft(p) {
     $('#draft-dlg').showModal();
   } catch (e) { showError(e); }
 }
-async function loadPlaces() {
-  const j = await api('/api/places'); places = j.places; rev = j.rev;
-  const sel = $('#f-city'), cur = sel.value, cities = [...new Set(places.map((p) => p.city).filter(Boolean))].sort();
-  sel.replaceChildren(el('option', { value: '', text: 'Все города' }));
-  for (const c of cities) sel.append(el('option', { value: c, text: c }));
-  sel.value = cities.includes(cur) ? cur : '';
+// Список приходит с сервера страницами по 200: фильтры и сортировку считает сервер,
+// поэтому даже база на сотни тысяч заведений не грузит телефон.
+let total = 0, counts = { new: 0, base: 0 }, loadSeq = 0;
+async function loadPlaces(more) {
+  const seq = ++loadSeq, q = new URLSearchParams(filterParams());
+  q.set('offset', more ? places.length : 0);
+  q.set('limit', more ? PAGE_SIZE : Math.min(1000, Math.max(PAGE_SIZE, places.length)));
+  const j = await api('/api/places?' + q);
+  if (seq !== loadSeq) return;  // пока ждали, фильтр уже поменяли
+  places = more ? places.concat(j.places) : j.places; rev = j.rev; total = j.total; counts = j.counts;
+  if (j.cities) {
+    const sel = $('#f-city'), cur = sel.value;
+    sel.replaceChildren(el('option', { value: '', text: 'Все города' }));
+    const names = j.cities.map((c) => c[0]).sort((a, b) => a.localeCompare(b, 'ru'));
+    const n = Object.fromEntries(j.cities);
+    for (const c of names) sel.append(el('option', { value: c, text: c + ' · ' + n[c] }));
+    if (cur && !n[cur]) sel.append(el('option', { value: cur, text: cur }));
+    sel.value = cur;
+  }
   render();
 }
+function reload() { loadPlaces(false).catch(showError); }
+let textTimer = 0;
 function minutes(sec) { return sec < 90 ? 'меньше двух минут' : 'примерно ' + Math.round(sec / 60) + ' мин'; }
 function buildCats(list, saved) {
   const box = $('#cats');
@@ -2919,17 +3224,17 @@ $('#check-btn').addEventListener('click', () => act(async () => {
 $('#stop-btn').addEventListener('click', () => act(async () => { await api('/api/stop', {}); toast('Остановлено'); }));
 $('#ping-btn').addEventListener('click', () => act(async () => { await api('/api/ping', {}); toast('Проверяю связь с серверами карт'); }));
 $('#csv-btn').addEventListener('click', () => act(async () => {
-  const ids = visible().map((p) => p.id);
-  if (!ids.length) throw new Error('Показывать нечего: измените фильтры.');
+  if (!total) throw new Error('Показывать нечего: измените фильтры.');
+  const filters = filterParams();
   if (me) {  // на сервере файл скачивается в телефон или браузер
-    const r = await fetch('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Zorko': '1' }, body: JSON.stringify({ ids }) });
+    const r = await fetch('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Zorko': '1' }, body: JSON.stringify({ filters }) });
     if (!r.ok) throw new Error('Не получилось выгрузить.');
     const a = el('a', { href: URL.createObjectURL(await r.blob()), download: 'zorko.csv' });
     document.body.append(a); a.click(); a.remove();
-    toast('Скачано строк: ' + ids.length);
+    toast('Скачано строк: ' + total);
     return;
   }
-  const j = await api('/api/export-file', { ids });
+  const j = await api('/api/export-file', { filters });
   toast('Сохранено строк: ' + j.rows + '. Файл: ' + j.path);
 }));
 let sitePlace = null;
@@ -2955,13 +3260,22 @@ $('#site-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e
 $('#clear-btn').addEventListener('click', () => $('#clear-dlg').showModal());
 $('#clear-no').addEventListener('click', () => $('#clear-dlg').close());
 $('#clear-yes').addEventListener('click', () => act(async () => { await api('/api/clear', {}); $('#clear-dlg').close(); toast('База очищена'); }));
-$('#more-btn').addEventListener('click', () => { shown += PAGE_SIZE; render(); });
+$('#more-btn').addEventListener('click', () => { loadPlaces(true).catch(showError); });
 $('#logout-btn').addEventListener('click', () => act(async () => { await api('/api/logout', {}); location.reload(); }));
 // Перешли по любой ссылке заведения — оно уходит из «Новых» во вкладку «База».
+function moveTo(p, status) {
+  const was = p.status;
+  p.status = status; save(p);
+  if ((was === 'new') === (status === 'new')) return;
+  counts[was === 'new' ? 'new' : 'base']--; counts[status === 'new' ? 'new' : 'base']++;
+  updTabs();
+  if (!$('#f-status').value) {  // заведение ушло в другую вкладку — убираем из этой
+    setTimeout(() => { places = places.filter((x) => x !== p); total = Math.max(0, total - 1); render(); }, 400);
+  }
+}
 function toBase(p) {
   if (!p || p.status !== 'new') return;
-  p.status = 'base'; save(p); updTabs();
-  setTimeout(render, 400);
+  moveTo(p, 'base');
 }
 $('#rows').addEventListener('click', (e) => {
   const a = e.target.closest('a'), tr = e.target.closest('tr');
@@ -2970,15 +3284,15 @@ $('#rows').addEventListener('click', (e) => {
 $('#draft-links').addEventListener('click', (e) => { if (e.target.closest('a')) toBase(draftPlace); });
 $('#draft-dlg').addEventListener('close', () => render());
 function updTabs() {
-  const n = places.filter((p) => !p.hidden && p.status === 'new').length, b = places.filter((p) => !p.hidden && p.status !== 'new').length;
+  const n = counts.new.toLocaleString('ru-RU'), b = counts.base.toLocaleString('ru-RU');
   $('#tab-new').textContent = 'Новые · ' + n; $('#tab-base').textContent = 'База · ' + b;
   for (const [id, k] of [['#tab-new', 'new'], ['#tab-base', 'base']]) { $(id).classList.toggle('main', tab === k); $(id).setAttribute('aria-pressed', String(tab === k)); }
 }
-for (const [id, k] of [['#tab-new', 'new'], ['#tab-base', 'base']]) $(id).addEventListener('click', () => { tab = k; shown = PAGE_SIZE; updTabs(); render(); saveUi(); });
+for (const [id, k] of [['#tab-new', 'new'], ['#tab-base', 'base']]) $(id).addEventListener('click', () => { tab = k; places = []; updTabs(); reload(); saveUi(); });
 for (const id of ['#f-site', '#f-status', '#f-chain', '#f-city', '#f-sort', '#f-contact', '#f-hidden']) {
-  $(id).addEventListener('change', () => { shown = PAGE_SIZE; render(); saveUi(); });
+  $(id).addEventListener('change', () => { places = []; reload(); saveUi(); });
 }
-$('#f-text').addEventListener('input', () => { shown = PAGE_SIZE; render(); });
+$('#f-text').addEventListener('input', () => { clearTimeout(textTimer); textTimer = setTimeout(() => { places = []; reload(); }, 300); });
 $('#city').addEventListener('change', saveUi);
 $('#my-name').addEventListener('change', (e) => act(async () => { await api('/api/settings', { my_name: e.target.value }); toast('Сохранено'); }));
 $('#offer').addEventListener('change', (e) => act(async () => { await api('/api/settings', { offer: e.target.value }); toast('Сохранено'); }));
