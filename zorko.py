@@ -4177,7 +4177,7 @@ tick();
   const MONO_VS = 'attribute vec2 p; void main() { gl_Position = vec4(p, 0., 1.); }';
   const MONO_FS = `
 precision highp float;
-uniform vec2 uRes, uM; uniform float uT, uScroll, uFade, uK; uniform vec4 uRP[10];
+uniform vec2 uRes, uM; uniform float uT, uScroll, uFade, uK; uniform vec4 uRP[16];
 float h21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
 float n2(vec2 p) {
   vec2 i = floor(p), f = fract(p), u = f * f * (3. - 2. * f);
@@ -4193,15 +4193,20 @@ float height(vec2 p) {
   vec2 q = vec2(fbm(p + vec2(0., t)), fbm(p + vec2(5.2, 1.3) - t));
   vec2 r = vec2(fbm(p + 1.7 * q + vec2(1.7, 9.2) + t * .7), fbm(p + 1.7 * q + vec2(8.3, 2.8) - t * .6));
   float h = fbm(p * .9 + 1.5 * r);
-  for (int i = 0; i < 10; i++) {
+  // круги как от капли в ртуть: пакет из нескольких колец разбегается, растягивается,
+  // становится ниже с расстоянием и плавно гаснет
+  for (int i = 0; i < 16; i++) {
     vec4 R = uRP[i]; float age = uT - R.z;
-    if (R.w > 0. && age > 0. && age < 7.) {
-      float w = length(p - R.xy) - age * .22;
-      h += R.w * .045 * sin(w * 16.) * exp(-w * w * 9.) * exp(-age * .7);
+    if (R.w > 0. && age > 0. && age < 6.) {
+      float d = length(p - R.xy), front = age * .32, x = d - front;
+      float wl = 18. / (1. + age * .6);                       // волны со временем длиннее
+      float pack = exp(-x * x * (14. / (1. + age * 1.5)));     // и пакет шире
+      float grow = smoothstep(0., .12, age);                   // волна рождается, а не появляется
+      h += R.w * .1 * grow * sin(x * wl * 3.) * pack * exp(-age * .55) / (1. + d * 3.);
     }
   }
   float dm = length(p - uM);
-  h -= .1 * exp(-dm * dm * 12.);
+  h -= .17 * exp(-dm * dm * 10.);
   return h;
 }
 float env(vec3 r) {
@@ -4227,7 +4232,7 @@ void main() {
   gl_FragColor = vec4(vec3(c), 1.);
 }`;
   let gl = null, glc = null, glProg = null, glU = {}, glFail = false, glScale = .6;
-  let mScroll = 0, mx2 = 0, my2 = -3, fadeNow = 1, rp = new Float32Array(40), rpI = 0, rpLast = 0, rpX = -9, rpY = -9;
+  let mScroll = 0, mx2 = 0, my2 = -3, fadeNow = 1, rp = new Float32Array(64), rpI = 0, rpLast = 0, rpX = -9, rpY = -9;
   function monoSize() {
     if (!gl) return;
     glScale = W < 760 ? .42 : .6;  // жидкость гладкая — считаем в меньшем разрешении, браузер растянет
@@ -4264,17 +4269,17 @@ void main() {
     return [(x / W - .5) * asp * 1.15, (.5 - y / H) * 1.15 + mScroll];
   }
   function ripple(x, y, power) {
-    const q = surf(x, y), k = (rpI++ % 10) * 4;
+    const q = surf(x, y), k = (rpI++ % 16) * 4;
     rp[k] = q[0]; rp[k + 1] = q[1]; rp[k + 2] = performance.now() / 1000; rp[k + 3] = power;
   }
   addEventListener('pointermove', (e) => {
     if (THEME !== 'mono') return;
     const now = performance.now();
-    if (now - rpLast > 220 && Math.hypot(e.clientX - rpX, e.clientY - rpY) > 60) {
-      rpLast = now; rpX = e.clientX; rpY = e.clientY; ripple(e.clientX, e.clientY, .35);
+    if (now - rpLast > 130 && Math.hypot(e.clientX - rpX, e.clientY - rpY) > 40) {  // след ряби за курсором
+      rpLast = now; rpX = e.clientX; rpY = e.clientY; ripple(e.clientX, e.clientY, .6);
     }
   }, { passive: true });
-  addEventListener('pointerdown', (e) => { if (THEME === 'mono') ripple(e.clientX, e.clientY, 1.1); }, { passive: true });
+  addEventListener('pointerdown', (e) => { if (THEME === 'mono') ripple(e.clientX, e.clientY, 2); }, { passive: true });
   function drawMono(now) {
     if (!gl) { cx.globalAlpha = 1; cx.fillStyle = '#000'; cx.fillRect(0, 0, W, H); return; }
     const deep = scrollY > innerHeight * 1.6;
@@ -4291,7 +4296,7 @@ void main() {
     gl.uniform1f(glU.uT, now / 1000);
     gl.uniform1f(glU.uScroll, mScroll);
     gl.uniform1f(glU.uFade, fadeNow);
-    gl.uniform1f(glU.uK, .36);
+    gl.uniform1f(glU.uK, .4);
     gl.uniform4fv(glU.uRP, rp);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
