@@ -3804,7 +3804,7 @@ tick();
     // Пока человек листает — фон почти не трогаем, вся сила уходит на прокрутку.
     // Под списком фон закрыт вуалью, там хватает 15 кадров.
     const deep = scrollY > innerHeight * 1.1, scrolling = now - scrollAt < 200;
-    const gap = scrolling ? (deep ? 1e9 : 50) : deep ? 66 : (THEME === 'grid' || THEME === 'mono') ? 33 : 16;
+    const gap = scrolling ? (deep ? 1e9 : 50) : deep ? 66 : THEME === 'grid' ? 33 : 16;
     if (document.hidden || now - last < gap - 1) return;
     if (THEME !== 'grid') { last = now; drawTheme(now); return; }
     last = now;
@@ -4189,19 +4189,19 @@ float fbm(vec2 p) {
   return s;
 }
 float height(vec2 p) {
-  float t = uT * .05;
+  float t = uT * .02;  // медленно: жидкость должна течь, а не дрожать
   vec2 q = vec2(fbm(p + vec2(0., t)), fbm(p + vec2(5.2, 1.3) - t));
-  vec2 r = vec2(fbm(p + 2.6 * q + vec2(1.7, 9.2) + t * .7), fbm(p + 2.6 * q + vec2(8.3, 2.8) - t * .6));
-  float h = fbm(p * .9 + 2.2 * r);
+  vec2 r = vec2(fbm(p + 1.7 * q + vec2(1.7, 9.2) + t * .7), fbm(p + 1.7 * q + vec2(8.3, 2.8) - t * .6));
+  float h = fbm(p * .9 + 1.5 * r);
   for (int i = 0; i < 10; i++) {
     vec4 R = uRP[i]; float age = uT - R.z;
-    if (R.w > 0. && age > 0. && age < 4.5) {
-      float w = length(p - R.xy) - age * .38;
-      h += R.w * .06 * sin(w * 30.) * exp(-w * w * 26.) * exp(-age * 1.05);
+    if (R.w > 0. && age > 0. && age < 7.) {
+      float w = length(p - R.xy) - age * .22;
+      h += R.w * .045 * sin(w * 16.) * exp(-w * w * 9.) * exp(-age * .7);
     }
   }
   float dm = length(p - uM);
-  h -= .14 * exp(-dm * dm * 22.);
+  h -= .1 * exp(-dm * dm * 12.);
   return h;
 }
 float env(vec3 r) {
@@ -4227,7 +4227,7 @@ void main() {
   gl_FragColor = vec4(vec3(c), 1.);
 }`;
   let gl = null, glc = null, glProg = null, glU = {}, glFail = false, glScale = .6;
-  let fadeNow = 1, rp = new Float32Array(40), rpI = 0, rpLast = 0, rpX = -9, rpY = -9;
+  let mScroll = 0, mx2 = 0, my2 = -3, fadeNow = 1, rp = new Float32Array(40), rpI = 0, rpLast = 0, rpX = -9, rpY = -9;
   function monoSize() {
     if (!gl) return;
     glScale = W < 760 ? .42 : .6;  // жидкость гладкая — считаем в меньшем разрешении, браузер растянет
@@ -4261,7 +4261,7 @@ void main() {
   }
   function surf(x, y) {  // экранная точка -> координата на поверхности жидкости
     const asp = W / H;
-    return [(x / W - .5) * asp * 1.15, (.5 - y / H) * 1.15 + scrollY / H * .5];
+    return [(x / W - .5) * asp * 1.15, (.5 - y / H) * 1.15 + mScroll];
   }
   function ripple(x, y, power) {
     const q = surf(x, y), k = (rpI++ % 10) * 4;
@@ -4270,22 +4270,26 @@ void main() {
   addEventListener('pointermove', (e) => {
     if (THEME !== 'mono') return;
     const now = performance.now();
-    if (now - rpLast > 90 && Math.hypot(e.clientX - rpX, e.clientY - rpY) > 26) {
-      rpLast = now; rpX = e.clientX; rpY = e.clientY; ripple(e.clientX, e.clientY, .55);
+    if (now - rpLast > 220 && Math.hypot(e.clientX - rpX, e.clientY - rpY) > 60) {
+      rpLast = now; rpX = e.clientX; rpY = e.clientY; ripple(e.clientX, e.clientY, .35);
     }
   }, { passive: true });
-  addEventListener('pointerdown', (e) => { if (THEME === 'mono') ripple(e.clientX, e.clientY, 1.6); }, { passive: true });
+  addEventListener('pointerdown', (e) => { if (THEME === 'mono') ripple(e.clientX, e.clientY, 1.1); }, { passive: true });
   function drawMono(now) {
     if (!gl) { cx.globalAlpha = 1; cx.fillStyle = '#000'; cx.fillRect(0, 0, W, H); return; }
     const deep = scrollY > innerHeight * 1.6;
     fadeNow += ((deep ? .5 : 1) - fadeNow) * .05;
-    const hasP = px > -999 && now - pAt < 4000, m = hasP ? surf(px, py) : [99, 99];
+    // всё сглаживаем: прокрутка и курсор догоняют цель плавно, без рывков
+    mScroll += (scrollY / H * .25 - mScroll) * .06;
+    const hasP = px > -999 && now - pAt < 4000, tgt = hasP ? surf(px, py) : [mx2, my2 - 3];
+    mx2 += (tgt[0] - mx2) * .07; my2 += (tgt[1] - my2) * .07;
+    const m = [mx2, my2];
     const busy = document.body.classList.contains('busy') ? 2.2 : 1;
     gl.useProgram(glProg);
     gl.uniform2f(glU.uRes, glc.width, glc.height);
     gl.uniform2f(glU.uM, m[0], m[1]);
     gl.uniform1f(glU.uT, now / 1000);
-    gl.uniform1f(glU.uScroll, scrollY / H * .5);
+    gl.uniform1f(glU.uScroll, mScroll);
     gl.uniform1f(glU.uFade, fadeNow);
     gl.uniform1f(glU.uK, .36);
     gl.uniform4fv(glU.uRP, rp);
