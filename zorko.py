@@ -2951,6 +2951,24 @@ a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rg
 html[data-theme=storm]{--acc:#A8CCFF;--acc2:#5B95FF;--acc-rgb:150,195,255;--acc-ink:#06101f}
 html[data-theme=sakura]{--acc:#FFB0CA;--acc2:#FF6FA0;--acc-rgb:255,160,195;--acc-ink:#24060f}
 html[data-theme=matrix]{--acc:#5CFF8A;--acc2:#00C853;--acc-rgb:80,255,140;--acc-ink:#021a09}
+html[data-theme=mono]{--acc:#FFFFFF;--acc2:#8a8a8a;--acc-rgb:255,255,255;--acc-ink:#000;--mute:#8d8d8d;--line:rgba(255,255,255,.1);--line2:rgba(255,255,255,.2)}
+#gl{position:fixed;inset:0;width:100%;height:100%;display:block;z-index:0}
+html:not([data-theme=mono]) #gl{display:none}
+html[data-theme=mono] #bg{visibility:hidden}
+html[data-theme=mono] body{background:#000}
+html[data-theme=mono] .veil{background:radial-gradient(130% 95% at 72% 42%,rgba(0,0,0,0) 0,rgba(0,0,0,.6) 72%),linear-gradient(90deg,rgba(0,0,0,.72) 0,rgba(0,0,0,.2) 55%,rgba(0,0,0,0) 100%)}
+html[data-theme=mono] .hero h1 .acc{color:transparent;-webkit-text-stroke:1.6px #fff}
+html[data-theme=mono] .panel,html[data-theme=mono] .tile{background:rgba(0,0,0,.86)}
+html[data-theme=mono] .score.hi{background:#fff;color:#000;border-color:#fff;box-shadow:none}
+html[data-theme=mono] .tag.none{border-color:rgba(255,255,255,.75);color:#fff;background:transparent}
+html[data-theme=mono] .bar i{background:#fff;box-shadow:0 0 14px rgba(255,255,255,.55)}
+html[data-theme=mono] button.main{background:#fff;color:#000;border-color:#fff}
+html[data-theme=mono] button.main:hover{background:#000;color:#fff;box-shadow:0 0 0 1px #fff}
+html[data-theme=mono] ::selection{background:#fff;color:#000}
+html[data-theme=mono] .brand svg{color:#fff}
+#cur{position:fixed;left:0;top:0;width:30px;height:30px;margin:-15px 0 0 -15px;border-radius:50%;background:#fff;mix-blend-mode:difference;
+  pointer-events:none;z-index:9999;transition:width .35s var(--e2),height .35s var(--e2),margin .35s var(--e2)}
+#cur.big{width:64px;height:64px;margin:-32px 0 0 -32px}
 html[data-theme] .veil{background:linear-gradient(90deg,rgba(3,3,3,.72) 0,rgba(3,3,3,.5) 38%,rgba(3,3,3,.12) 75%,rgba(3,3,3,0) 100%)}
 @media (max-width:760px){html[data-theme] .veil{background:rgba(3,3,3,.35)}}
 #me{display:flex;align-items:center;gap:10px}#me button{min-height:36px;padding:6px 12px;font-size:13px}
@@ -3030,7 +3048,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   </div>
   <div class="hdr-r"><div id="stats">Заведений в базе: 0</div>
     <div class="look"><label class="vh" for="theme">Оформление</label>
-      <select id="theme"><option value="grid">Сетка</option><option value="storm">Гроза</option><option value="sakura">Сакура</option><option value="matrix">Матрица</option></select>
+      <select id="theme"><option value="grid">Сетка</option><option value="storm">Гроза</option><option value="sakura">Сакура</option><option value="matrix">Матрица</option><option value="mono">Монохром</option></select>
       <div id="snd-wrap" hidden><button type="button" id="snd" aria-expanded="false" aria-controls="mix" title="Громкость дождя"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path class="w" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/><path class="x" d="m16 9 6 6m0-6-6 6"/></svg></button>
         <div id="mix" class="mix" hidden role="group" aria-label="Звук дождя">
           <div class="mix-h"><span class="mono">Дождь</span><span class="mono" id="vol-n">30%</span></div>
@@ -3826,7 +3844,7 @@ tick();
   addEventListener('scroll', () => { scrollAt = performance.now(); }, { passive: true });
   let THEME = 'grid';
   try { THEME = localStorage.getItem('zorko-theme') || 'grid'; } catch (e) {}
-  if (!['grid', 'storm', 'sakura', 'matrix'].includes(THEME)) THEME = 'grid';
+  if (!['grid', 'storm', 'sakura', 'matrix', 'mono'].includes(THEME)) THEME = 'grid';
   let px = -9999, py = -9999, ppx = -9999, ppy = -9999, pAt = 0, lastT = 0;
   const onPtr = (e) => { px = e.clientX; py = e.clientY; pAt = performance.now(); };
   addEventListener('pointermove', onPtr, { passive: true });
@@ -4153,17 +4171,178 @@ tick();
     }
   }
 
+  // Монохром (в духе squidly/koln): облако белых точек на WebGL. При прокрутке страницы
+  // точки перетекают из слова ZORKO в сферу, галактику и рельеф; от курсора разбегаются,
+  // клик пускает ударную волну. Аддитивный блендинг: где точки гуще — там белее.
+  const MONO_VS = `
+attribute vec3 a; attribute vec3 b; attribute vec3 r;
+uniform float uK, uT, uAsp, uPix, uFade, uZoom; uniform vec2 uM, uRot; uniform vec3 uS;
+varying float vA;
+void main() {
+  vec3 p = mix(a, b, uK);
+  float s = sin(uK * 3.14159);
+  p += (r - .5) * s * .9;
+  p += .012 * vec3(sin(uT * .7 + r.x * 40.), cos(uT * .6 + r.y * 40.), sin(uT * .5 + r.z * 40.));
+  float cy = cos(uRot.x), sy = sin(uRot.x), cp = cos(uRot.y), sp = sin(uRot.y);
+  p.xz = mat2(cy, -sy, sy, cy) * p.xz;
+  p.yz = mat2(cp, -sp, sp, cp) * p.yz;
+  float z = p.z + 2.6;
+  vec2 q = p.xy / z * 2.2 * uZoom; q.x /= uAsp;
+  vec2 d = q - uM; float dl = length(d * vec2(uAsp, 1.));
+  q += normalize(d + 1e-5) * .1 * exp(-dl * dl * 26.);
+  float age = uT - uS.z; vec2 e = q - uS.xy; float w = length(e * vec2(uAsp, 1.)) - age * 1.2;
+  q += normalize(e + 1e-5) * .06 * exp(-w * w * 80.) * exp(-age * 1.5) * step(0., age);
+  gl_Position = vec4(q, 0., 1.);
+  gl_PointSize = uPix * (1. + r.y * 1.7) * 2.6 / z;
+  vA = (.3 + .7 * r.z) * clamp(1.7 - z * .38, .2, 1.) * uFade;
+}`;
+  const MONO_FS = `
+precision mediump float; varying float vA;
+void main() { vec2 c = gl_PointCoord - .5; float a = smoothstep(.5, .0, length(c)); gl_FragColor = vec4(1., 1., 1., a * vA * .62); }`;
+  let gl = null, glc = null, glProg = null, glU = {}, glL = {}, glShapes = [], glR = null, glN = 0, glFail = false;
+  let mYaw = 0, mPitch = 0, spinA = 0, fadeNow = 1, shock = [0, 0, -99], anchors = [0, 1, 2, 3], anchorsAt = 0;
+  const smooth = (x) => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+  function monoShapes(N) {
+    const out = [];
+    const tw = 720, th = 220, tc = document.createElement('canvas'); tc.width = tw; tc.height = th;
+    const g = tc.getContext('2d');
+    g.fillStyle = '#fff'; g.font = '900 188px "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif';
+    g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('ZORKO', tw / 2, th / 2 + 8);
+    const px = g.getImageData(0, 0, tw, th).data, pts = [];
+    for (let y = 0; y < th; y += 2) for (let x = 0; x < tw; x += 2) if (px[(y * tw + x) * 4 + 3] > 140) pts.push(x, y);
+    const A = new Float32Array(N * 3);
+    for (let i = 0; i < N; i++) {
+      const k = ((Math.random() * pts.length / 2) | 0) * 2;
+      A[i * 3] = (pts[k] + Math.random() * 2 - tw / 2) / tw * 2.4 + .42;  // справа, чтобы не спорить с заголовком
+      A[i * 3 + 1] = -(pts[k + 1] + Math.random() * 2 - th / 2) / tw * 2.4;
+      A[i * 3 + 2] = (Math.random() - .5) * .14;
+    }
+    out.push(A);
+    const B = new Float32Array(N * 3), ga = Math.PI * (3 - Math.sqrt(5));
+    for (let i = 0; i < N; i++) {
+      const y = 1 - 2 * (i + .5) / N, rr = Math.sqrt(1 - y * y), t = ga * i, Rr = .82 + (Math.random() - .5) * .04;
+      B[i * 3] = Math.cos(t) * rr * Rr; B[i * 3 + 1] = y * Rr; B[i * 3 + 2] = Math.sin(t) * rr * Rr;
+    }
+    out.push(B);
+    const C = new Float32Array(N * 3);
+    for (let i = 0; i < N; i++) {
+      const arm = i % 3, t = Math.pow(Math.random(), .75), ang = t * 9 + arm * 2.094 + (Math.random() - .5) * .6 * (1 - t * .6);
+      const rad = .06 + t * 1.2;
+      C[i * 3] = Math.cos(ang) * rad; C[i * 3 + 2] = Math.sin(ang) * rad; C[i * 3 + 1] = (Math.random() - .5) * .14 * (1 - t * .7);
+    }
+    out.push(C);
+    const D = new Float32Array(N * 3), side = Math.ceil(Math.sqrt(N));
+    for (let i = 0; i < N; i++) {
+      const gx = (i % side) / side * 3.6 - 1.8, gz = Math.floor(i / side) / side * 3.6 - 1.8;
+      D[i * 3] = gx; D[i * 3 + 2] = gz;
+      D[i * 3 + 1] = -.42 + .17 * Math.sin(gx * 3.1) * Math.cos(gz * 2.4) + .06 * Math.sin(gx * 7 + gz * 5);
+    }
+    out.push(D);
+    return out;
+  }
+  function monoSize() {
+    if (!gl) return;
+    const d = Math.min(W < 760 ? 1.25 : 1.75, window.devicePixelRatio || 1);
+    glc.width = Math.round(W * d); glc.height = Math.round(H * d); glc.dataset.d = d;
+    gl.viewport(0, 0, glc.width, glc.height);
+  }
+  function monoInit() {
+    if (gl || glFail) { monoSize(); return; }
+    try {
+      glc = document.createElement('canvas'); glc.id = 'gl'; glc.setAttribute('aria-hidden', 'true');
+      document.body.prepend(glc);
+      gl = glc.getContext('webgl', { antialias: false, alpha: false });
+      if (!gl) throw new Error('no webgl');
+      const sh = (type, src) => {
+        const o = gl.createShader(type); gl.shaderSource(o, src); gl.compileShader(o);
+        if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o));
+        return o;
+      };
+      glProg = gl.createProgram();
+      gl.attachShader(glProg, sh(gl.VERTEX_SHADER, MONO_VS)); gl.attachShader(glProg, sh(gl.FRAGMENT_SHADER, MONO_FS));
+      gl.linkProgram(glProg); gl.useProgram(glProg);
+      for (const n of ['uK', 'uT', 'uAsp', 'uPix', 'uM', 'uRot', 'uS', 'uFade', 'uZoom']) glU[n] = gl.getUniformLocation(glProg, n);
+      for (const n of ['a', 'b', 'r']) { glL[n] = gl.getAttribLocation(glProg, n); gl.enableVertexAttribArray(glL[n]); }
+      const hc = navigator.hardwareConcurrency || 4;
+      glN = W < 760 ? 22000 : hc >= 8 ? 80000 : 45000;  // точек по силе устройства
+      glShapes = monoShapes(glN).map((arr) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW); return b; });
+      const Rr = new Float32Array(glN * 3); for (let i = 0; i < Rr.length; i++) Rr[i] = Math.random();
+      glR = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, glR); gl.bufferData(gl.ARRAY_BUFFER, Rr, gl.STATIC_DRAW);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE); gl.disable(gl.DEPTH_TEST);
+      monoSize();
+    } catch (e) {
+      glFail = true; if (glc) glc.remove(); glc = null; gl = null;  // без WebGL — просто чёрный фон
+    }
+  }
+  function monoAnchors() {
+    // точки, где фигура меняется: начало страницы, поиск, подпись, список
+    const q = ['#scan-form', '#my-name', '#rows'].map((sel) => document.querySelector(sel));
+    anchors = [0].concat(q.map((n, i) => n ? n.getBoundingClientRect().top + scrollY - innerHeight * .65 : (i + 1) * innerHeight));
+    for (let i = 1; i < anchors.length; i++) anchors[i] = Math.max(anchors[i], anchors[i - 1] + 50);
+  }
+  function bindShape(name, buf) { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.vertexAttribPointer(glL[name], 3, gl.FLOAT, false, 0, 0); }
+  function drawMono(now, dt) {
+    if (!gl) { cx.globalAlpha = 1; cx.fillStyle = '#000'; cx.fillRect(0, 0, W, H); return; }
+    if (now - anchorsAt > 600) { monoAnchors(); anchorsAt = now; }
+    const y = scrollY;
+    let i = 0;
+    while (i < anchors.length - 2 && y >= anchors[i + 1]) i++;
+    const f = clamp((y - anchors[i]) / Math.max(1, anchors[i + 1] - anchors[i]), 0, 1);
+    const k = smooth((f - .25) / .75);
+    const busy = document.body.classList.contains('busy') ? 3 : 1;
+    spinA += dt * .09 * busy * clamp(i + k, 0, 1);  // слово ZORKO не крутим, остальное медленно вращается
+    const pitchBase = [0, .1, .95, .45], pb = pitchBase[i] + (pitchBase[i + 1] - pitchBase[i]) * k;
+    const hasP = px > -999 && now - pAt < 4000;
+    mYaw += ((hasP ? (px / W - .5) * .6 : 0) - mYaw) * .05;
+    mPitch += ((hasP ? (py / H - .5) * .35 : 0) + pb - mPitch) * .05;
+    const deep = y > anchors[3] - innerHeight * .2;
+    fadeNow += ((deep ? .55 : 1) - fadeNow) * .05;
+    const asp = W / H;
+    gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(glProg);
+    bindShape('a', glShapes[i]); bindShape('b', glShapes[i + 1]); bindShape('r', glR);
+    gl.uniform1f(glU.uK, k); gl.uniform1f(glU.uT, now / 1000); gl.uniform1f(glU.uAsp, asp);
+    gl.uniform1f(glU.uPix, +glc.dataset.d || 1); gl.uniform1f(glU.uFade, fadeNow); gl.uniform1f(glU.uZoom, Math.min(1, asp / 1.1));
+    gl.uniform2f(glU.uM, hasP ? px / W * 2 - 1 : 9, hasP ? 1 - py / H * 2 : 9);
+    gl.uniform2f(glU.uRot, mYaw + spinA, mPitch);
+    gl.uniform3f(glU.uS, shock[0], shock[1], shock[2]);
+    gl.drawArrays(gl.POINTS, 0, glN);
+  }
+  addEventListener('pointerdown', (e) => {
+    if (THEME === 'mono') shock = [e.clientX / W * 2 - 1, 1 - e.clientY / H * 2, performance.now() / 1000];
+  }, { passive: true });
+  // курсор-инверсия: белый круг с mix-blend-mode: difference догоняет мышь
+  let curEl = null, curX = -100, curY = -100;
+  function monoCursor(on) {
+    if (on && FINE && !RM && !curEl) {
+      curEl = document.createElement('div'); curEl.id = 'cur'; curEl.setAttribute('aria-hidden', 'true');
+      document.body.append(curEl); requestAnimationFrame(curLoop);
+    }
+    if (!on && curEl) { curEl.remove(); curEl = null; }
+  }
+  function curLoop() {
+    if (!curEl) return;
+    requestAnimationFrame(curLoop);
+    curX += (px - curX) * .2; curY += (py - curY) * .2;
+    curEl.style.transform = 'translate3d(' + curX + 'px,' + curY + 'px,0)';
+  }
+  document.addEventListener('pointerover', (e) => {
+    if (curEl) curEl.classList.toggle('big', !!(e.target.closest && e.target.closest('a,button,select,input,textarea,label,summary,tr.pick,.mem')));
+  }, { passive: true });
+
   function themeResize() {
     if (THEME === 'storm') { makeRain(); makeFog(); }
     if (THEME === 'sakura') makeSakura();
     if (THEME === 'matrix') makeMatrix();
+    if (THEME === 'mono') monoInit();
   }
   function drawTheme(now) {
     const dt = Math.min(.05, lastT ? (now - lastT) / 1000 : .016); lastT = now;
-    if (THEME === 'storm') drawStorm(now, dt); else if (THEME === 'matrix') drawMatrix(now, dt); else drawSakura(now, dt);
+    if (THEME === 'storm') drawStorm(now, dt); else if (THEME === 'matrix') drawMatrix(now, dt);
+    else if (THEME === 'mono') drawMono(now, dt); else drawSakura(now, dt);
   }
   function setTheme(v) {
-    THEME = ['grid', 'storm', 'sakura', 'matrix'].includes(v) ? v : 'grid';
+    THEME = ['grid', 'storm', 'sakura', 'matrix', 'mono'].includes(v) ? v : 'grid';
     if (THEME === 'grid') document.documentElement.removeAttribute('data-theme');
     else document.documentElement.dataset.theme = THEME;
     try { localStorage.setItem('zorko-theme', THEME); } catch (e) {}
@@ -4173,6 +4352,7 @@ tick();
     if (sw) sw.hidden = THEME !== 'storm';
     if (THEME !== 'storm') openMix(false);
     lastT = 0; nextBolt = 0; flash = 0; bolt = null;
+    monoCursor(THEME === 'mono');
     if (W) themeResize();
     audioSync();
     if (RM) requestAnimationFrame(frame);
