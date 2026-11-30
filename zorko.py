@@ -15,6 +15,7 @@
 import csv
 import datetime
 import hashlib
+import hmac
 import html as html_lib
 import io
 import ipaddress
@@ -23,6 +24,7 @@ import math
 import os
 import queue
 import re
+import secrets
 import socket
 import sqlite3
 import sys
@@ -35,6 +37,11 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = "127.0.0.1"
+# На сервере (ZORKO_AUTH=1) вход по логину и паролю: у каждого свои статусы, заметки и подпись,
+# а найденные заведения общие. На своём компьютере вход не нужен.
+AUTH = os.environ.get("ZORKO_AUTH") == "1"
+SESSION_DAYS = 60
+LOGIN_FAILS = {}  # адрес -> время неудачных попыток входа
 PORT = int(os.environ.get("ZORKO_PORT", "8765"))
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("ZORKO_DB", os.path.join(BASE, "zorko.db"))
@@ -245,6 +252,25 @@ def init_db():
         con.execute("CREATE INDEX IF NOT EXISTS places_state_hidden ON places(site_state, hidden, score)")
         con.execute("CREATE INDEX IF NOT EXISTS places_city ON places(city)")
         con.execute("CREATE INDEX IF NOT EXISTS places_name ON places(name)")
+        con.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "login TEXT UNIQUE COLLATE NOCASE, pw TEXT, created TEXT)")
+        con.execute("CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, uid INTEGER, expires REAL)")
+        con.execute("CREATE TABLE IF NOT EXISTS marks(uid INTEGER, place_id TEXT, status TEXT DEFAULT 'new', "
+                    "note TEXT DEFAULT '', hidden INTEGER DEFAULT 0, PRIMARY KEY(uid, place_id))")
+        con.execute("CREATE INDEX IF NOT EXISTS marks_place ON marks(place_id)")
+        con.execute("CREATE TABLE IF NOT EXISTS user_settings(uid INTEGER, key TEXT, value TEXT, PRIMARY KEY(uid, key))")
+        if not con.execute("SELECT 1 FROM settings WHERE key='marks_moved'").fetchone():
+            # Статусы, заметки и ручное «скрыть» раньше были общими — переносим их владельцу (uid 0).
+            con.execute("""INSERT OR IGNORE INTO marks(uid, place_id, status, note, hidden)
+                SELECT 0, id, COALESCE(status, 'new'), COALESCE(note, ''),
+                       CASE WHEN hidden_why='скрыто вручную' THEN 1 ELSE 0 END FROM places
+                WHERE COALESCE(status, 'new')<>'new' OR COALESCE(note, '')<>'' OR hidden_why='скрыто вручную'""")
+            con.execute("UPDATE places SET hidden=0, hidden_why='' WHERE hidden_why='скрыто вручную'")
+            con.execute("INSERT OR IGNORE INTO user_settings(uid, key, value) SELECT 0, key, value FROM settings "
+                        "WHERE key IN ('my_name', 'offer', 'ui', 'lang')")
+            con.execute("INSERT INTO settings(key, value) VALUES('marks_moved', '1')")
+        if not con.execute("SELECT 1 FROM settings WHERE key='invite'").fetchone():
+            con.execute("INSERT INTO settings(key, value) VALUES('invite', ?)", (secrets.token_hex(4),))
     # WAL: окно читает список, пока потоки пишут результаты, и никто никого не ждёт.
     with DB_LOCK:
         con = sqlite3.connect(DB_PATH, timeout=30)
@@ -254,9 +280,100 @@ def init_db():
             con.close()
 
 
-def get_settings():
+def get_settings(uid=0):
     with db() as con:
-        return {r["key"]: r["value"] for r in con.execute("SELECT key, value FROM settings")}
+        return {r["key"]: r["value"] for r in con.execute(
+            "SELECT key, value FROM user_settings WHERE uid=?", (uid,))}
+
+
+def global_setting(key):
+    with db() as con:
+        row = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else ""
+
+
+# Заведение глазами конкретного человека: общие данные карты + его статус, заметка и «скрыть».
+OWN_COLS = ("status", "note", "hidden", "hidden_why")
+PLACE_SELECT = ("SELECT p.id, " + ", ".join("p." + c for c, _ in COLUMNS if c not in OWN_COLS) +
+                """, COALESCE(m.status, 'new') AS status, COALESCE(m.note, '') AS note,
+    CASE WHEN m.hidden=1 THEN 1 WHEN m.hidden=-1 THEN 0 ELSE p.hidden END AS hidden,
+    CASE WHEN m.hidden=1 THEN 'скрыто вручную' WHEN m.hidden=-1 THEN '' ELSE p.hidden_why END AS hidden_why
+    FROM places p LEFT JOIN marks m ON m.place_id=p.id AND m.uid=? """)
+
+
+def set_mark(con, uid, place_id, field, value):
+    assert field in ("status", "note", "hidden")
+    con.execute("INSERT OR IGNORE INTO marks(uid, place_id) VALUES(?, ?)", (uid, place_id))
+    con.execute("UPDATE marks SET %s=? WHERE uid=? AND place_id=?" % field, (value, uid, place_id))
+
+
+# ---------- вход ----------
+
+def hash_pw(password, salt=None, rounds=240000):
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, rounds)
+    return "pbkdf2$%d$%s$%s" % (rounds, salt.hex(), digest.hex())
+
+
+def check_pw(password, stored):
+    try:
+        _, rounds, salt, digest = stored.split("$")
+        calc = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), int(rounds)).hex()
+        return hmac.compare_digest(calc, digest)
+    except (ValueError, AttributeError):
+        return False
+
+
+def token_key(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()  # в базе лежит только отпечаток
+
+
+def new_session(uid):
+    token = secrets.token_urlsafe(32)
+    with DB_LOCK, db() as con:
+        con.execute("DELETE FROM sessions WHERE expires<?", (time.time(),))
+        con.execute("INSERT INTO sessions(token, uid, expires) VALUES(?, ?, ?)",
+                    (token_key(token), uid, time.time() + SESSION_DAYS * 86400))
+    return token
+
+
+def too_many_fails(ip):
+    now = time.time()
+    fails = [t for t in LOGIN_FAILS.get(ip, []) if now - t < 900]
+    LOGIN_FAILS[ip] = fails
+    return len(fails) >= 10
+
+
+def login_user(login, password, ip):
+    if too_many_fails(ip):
+        raise ValueError("Слишком много попыток. Подождите 15 минут.")
+    with db() as con:
+        row = con.execute("SELECT id, pw FROM users WHERE login=?", (login,)).fetchone()
+    if not row or not check_pw(password, row["pw"]):
+        LOGIN_FAILS.setdefault(ip, []).append(time.time())
+        raise ValueError("Неверный логин или пароль.")
+    return row["id"]
+
+
+def register_user(login, password, invite, ip):
+    if too_many_fails(ip):
+        raise ValueError("Слишком много попыток. Подождите 15 минут.")
+    if not hmac.compare_digest(invite.strip().lower().encode(), global_setting("invite").lower().encode()):
+        LOGIN_FAILS.setdefault(ip, []).append(time.time())
+        raise ValueError("Неверный код приглашения.")
+    if not re.match(r"^[A-Za-z0-9_.\-]{3,32}$", login):
+        raise ValueError("Логин: 3–32 символа, латиница, цифры, точка, дефис или _.")
+    if len(password) < 8:
+        raise ValueError("Пароль: не короче 8 символов.")
+    with DB_LOCK, db() as con:
+        if con.execute("SELECT 1 FROM users WHERE login=?", (login,)).fetchone():
+            raise ValueError("Такой логин уже занят.")
+        uid = con.execute("INSERT INTO users(login, pw, created) VALUES(?, ?, ?)",
+                          (login, hash_pw(password), datetime.datetime.now().isoformat(timespec="seconds"))).lastrowid
+        if uid == 1:  # первый — владелец: ему достаются статусы и подпись, что были до аккаунтов
+            con.execute("UPDATE OR IGNORE marks SET uid=1 WHERE uid=0")
+            con.execute("UPDATE OR IGNORE user_settings SET uid=1 WHERE uid=0")
+    return uid
 
 
 def bump():
@@ -648,8 +765,9 @@ def dedupe():
     """Одно заведение — одна строка: совпал телефон или название в том же городе — это повтор.
     Оставляем самую полную запись, остальные прячем. Те, с кем вы уже работали, не трогаем."""
     with DB_LOCK, db() as con:
-        rows = con.execute("SELECT id, name, city, phone, address, score, status, note, hidden, chain "
-                           "FROM places").fetchall()
+        rows = con.execute("SELECT p.id, p.name, p.city, p.phone, p.address, p.score, p.hidden, p.chain, "
+                           "EXISTS(SELECT 1 FROM marks m WHERE m.place_id=p.id) AS worked "
+                           "FROM places p").fetchall()
         parent = {r["id"]: r["id"] for r in rows}
 
         def find(x):
@@ -679,10 +797,10 @@ def dedupe():
         for members in sets.values():
             if len(members) < 2:
                 continue
-            members.sort(key=lambda r: (r["status"] != "new" or bool(r["note"]), not r["hidden"],
+            members.sort(key=lambda r: (bool(r["worked"]), not r["hidden"],
                                         bool(r["address"]), bool(r["phone"]), r["score"]), reverse=True)
             for r in members[1:]:
-                if not r["hidden"] and r["status"] == "new" and not r["note"]:
+                if not r["hidden"] and not r["worked"]:
                     hide.append((r["id"],))
         con.executemany("UPDATE places SET hidden=1, hidden_why='повтор' WHERE id=?", hide)
     bump()
@@ -1749,7 +1867,7 @@ def csv_cell(value):
     return text
 
 
-def export_csv(ids=None):
+def export_csv(ids=None, uid=0):
     status_ru = dict(STATUSES)
     out = io.StringIO()
     writer = csv.writer(out, delimiter=";")
@@ -1757,7 +1875,7 @@ def export_csv(ids=None):
                      "Сайт", "Откуда сайт", "Состояние", "Проблемы сайта", "Статус", "Заметка",
                      "Часы работы", "На карте"])
     with db() as con:
-        rows = con.execute("SELECT * FROM places ORDER BY score DESC, name")
+        rows = con.execute(PLACE_SELECT + "ORDER BY p.score DESC, p.name", (uid,))
         for p in rows:
             if ids is not None and p["id"] not in ids:
                 continue
@@ -1770,9 +1888,9 @@ def export_csv(ids=None):
     return out.getvalue().encode("utf-8-sig")
 
 
-def save_csv_file(ids=None):
+def save_csv_file(ids=None, uid=0):
     """Кладёт выгрузку рядом с программой и открывает эту папку."""
-    data = export_csv(ids)
+    data = export_csv(ids, uid)
     rows = max(0, data.decode("utf-8-sig").strip().count("\n"))
     path = os.path.join(BASE, "zorko_export.csv")
     try:
@@ -1819,11 +1937,43 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def client_ip(self):
+        fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
+        return fwd or self.client_address[0]
+
+    def session_token(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            key, _, value = part.strip().partition("=")
+            if key == "zs":
+                return value
+        return ""
+
+    def user(self):
+        """id вошедшего; на своём компьютере всегда 0; None — не вошёл."""
+        if not AUTH:
+            return 0
+        token = self.session_token()
+        if not token:
+            return None
+        with db() as con:
+            row = con.execute("SELECT uid FROM sessions WHERE token=? AND expires>?",
+                              (token_key(token), time.time())).fetchone()
+        return row["uid"] if row else None
+
     def do_GET(self):
         if not self.local_only():
             return
         url = urllib.parse.urlparse(self.path)
         query = urllib.parse.parse_qs(url.query)
+        uid = self.user()
+        if uid is None:
+            if url.path == "/":
+                self.reply(200, LOGIN_PAGE, "text/html; charset=utf-8")
+            elif url.path == "/favicon.ico":
+                self.reply(204, b"", "image/x-icon")
+            else:
+                self.reply(401, {"error": "Войдите заново."})
+            return
         if url.path == "/":
             self.reply(200, PAGE, "text/html; charset=utf-8")
         elif url.path == "/favicon.ico":
@@ -1837,24 +1987,30 @@ class Handler(BaseHTTPRequestHandler):
                 stats = {r["site_state"]: r["n"] for r in con.execute(
                     "SELECT site_state, COUNT(*) n FROM places WHERE hidden=0 GROUP BY site_state")}
                 stats["hidden"] = con.execute("SELECT COUNT(*) n FROM places WHERE hidden=1").fetchone()["n"]
-            self.reply(200, {"job": job, "rev": REV[0], "stats": stats, "settings": get_settings(),
+            me = None
+            if AUTH:
+                with db() as con:
+                    row = con.execute("SELECT login FROM users WHERE id=?", (uid,)).fetchone()
+                me = {"login": row["login"] if row else "", "owner": uid == 1,
+                      "invite": global_setting("invite") if uid == 1 else ""}
+            self.reply(200, {"job": job, "rev": REV[0], "stats": stats, "settings": get_settings(uid), "me": me,
                              "categories": [[c[0], c[1]] for c in CATEGORIES], "statuses": STATUSES})
         elif url.path == "/api/places":
             with db() as con:
-                rows = [dict(r) for r in con.execute("SELECT * FROM places")]
+                rows = [dict(r) for r in con.execute(PLACE_SELECT, (uid,))]
             for r in rows:
                 r["issues"] = json.loads(r["issues"] or "[]")
                 r["site"] = r["website"] or r["found_site"] or ""
             self.reply(200, {"rev": REV[0], "places": rows})
         elif url.path == "/api/draft":
             with db() as con:
-                p = con.execute("SELECT * FROM places WHERE id=?", (query.get("id", [""])[0],)).fetchone()
+                p = con.execute(PLACE_SELECT + "WHERE p.id=?", (uid, query.get("id", [""])[0])).fetchone()
             if not p:
                 self.reply(404, {"error": "Заведение не найдено."})
             else:
-                self.reply(200, draft_variants(p, get_settings()))
+                self.reply(200, draft_variants(p, get_settings(uid)))
         elif url.path == "/api/export.csv":
-            self.reply(200, export_csv(), "text/csv; charset=utf-8",
+            self.reply(200, export_csv(None, uid), "text/csv; charset=utf-8",
                        {"Content-Disposition": 'attachment; filename="zorko.csv"'})
         else:
             self.reply(404, {"error": "not found"})
@@ -1870,6 +2026,30 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
             path = urllib.parse.urlparse(self.path).path
             extra = {}
+            if path in ("/api/login", "/api/register"):
+                login, password = str(data.get("login", "")).strip(), str(data.get("password", ""))
+                if path == "/api/login":
+                    uid = login_user(login, password, self.client_ip())
+                else:
+                    uid = register_user(login, password, str(data.get("invite", "")), self.client_ip())
+                self.reply(200, {"ok": True}, extra={"Set-Cookie": "zs=%s; Path=/; Max-Age=%d; HttpOnly; Secure; "
+                                                     "SameSite=Lax" % (new_session(uid), SESSION_DAYS * 86400)})
+                return
+            uid = self.user()
+            if uid is None:
+                self.reply(401, {"error": "Войдите заново."})
+                return
+            if path == "/api/logout":
+                with DB_LOCK, db() as con:
+                    con.execute("DELETE FROM sessions WHERE token=?", (token_key(self.session_token()),))
+                self.reply(200, {"ok": True},
+                           extra={"Set-Cookie": "zs=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"})
+                return
+            if path == "/api/export":
+                ids = data.get("ids")
+                self.reply(200, export_csv(set(str(i) for i in ids) if isinstance(ids, list) else None, uid),
+                           "text/csv; charset=utf-8")
+                return
             if path == "/api/scan":
                 cities = [c.strip() for c in str(data.get("cities", "")).split(",") if c.strip()]
                 if not cities:
@@ -1889,8 +2069,9 @@ class Handler(BaseHTTPRequestHandler):
                 if status not in dict(STATUSES):
                     raise ValueError("Неизвестный статус.")
                 with DB_LOCK, db() as con:
-                    con.execute("UPDATE places SET status=?, note=? WHERE id=?",
-                                (status, str(data.get("note", ""))[:2000], str(data.get("id", ""))))
+                    place_id = str(data.get("id", ""))
+                    set_mark(con, uid, place_id, "status", status)
+                    set_mark(con, uid, place_id, "note", str(data.get("note", ""))[:2000])
                 bump()
             elif path == "/api/mark-site":
                 place_id = str(data.get("id", ""))
@@ -1910,28 +2091,30 @@ class Handler(BaseHTTPRequestHandler):
                 bump()
             elif path == "/api/hide":
                 ids = [str(i) for i in (data.get("ids") or [])][:5000]
-                hide = 1 if data.get("hide", True) else 0
-                why = "скрыто вручную" if hide else ""
+                hide = 1 if data.get("hide", True) else -1  # -1: «вернуть» даже то, что спрятано как повтор
                 with DB_LOCK, db() as con:
-                    con.executemany("UPDATE places SET hidden=?, hidden_why=? WHERE id=?",
-                                    [(hide, why, i) for i in ids])
+                    for i in ids:
+                        set_mark(con, uid, i, "hidden", hide)
                 bump()
             elif path == "/api/settings":
                 with DB_LOCK, db() as con:
                     for key in ("my_name", "offer", "ui", "lang"):
                         if key in data:
-                            con.execute("INSERT INTO settings(key, value) VALUES(?, ?) "
-                                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                                        (key, str(data[key])[:4000]))
+                            con.execute("INSERT INTO user_settings(uid, key, value) VALUES(?, ?, ?) "
+                                        "ON CONFLICT(uid, key) DO UPDATE SET value=excluded.value",
+                                        (uid, key, str(data[key])[:4000]))
             elif path == "/api/export-file":
                 ids = data.get("ids")
                 extra["path"], extra["rows"] = save_csv_file(
-                    set(str(i) for i in ids) if isinstance(ids, list) else None)
+                    set(str(i) for i in ids) if isinstance(ids, list) else None, uid)
             elif path == "/api/clear":
                 if JOB["running"]:
                     raise ValueError("Сначала остановите текущую задачу.")
+                if AUTH and uid != 1:
+                    raise ValueError("Очистить общую базу может только владелец.")
                 with DB_LOCK, db() as con:
                     con.execute("DELETE FROM places")
+                    con.execute("DELETE FROM marks")
                 bump()
             else:
                 self.reply(404, {"error": "not found"})
@@ -2079,6 +2262,41 @@ td select,td button,td a.mini{min-height:34px;padding:6px 10px;font-size:13px}
 a.mini{display:inline-block;border:1px solid var(--line2);border-radius:var(--r);text-decoration:none;text-align:center;font-size:13px;color:var(--ink2);
   transition:border-color .2s,color .2s,background-color .2s}
 a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rgba(var(--acc-rgb),.07)}
+.hdr-r{display:flex;align-items:center;gap:14px}
+#me{display:flex;align-items:center;gap:10px}#me button{min-height:36px;padding:6px 12px;font-size:13px}
+.tabs2 button{min-width:140px}
+/* телефон: таблица превращается в карточки, всё листается одной прокруткой страницы */
+@media (max-width:760px){
+  header{padding-top:12px;padding-bottom:12px}
+  .hero{min-height:auto;padding:26px 0 4px;gap:12px}
+  .hero h1{font-size:clamp(34px,10.5vw,50px)}
+  .panel{padding:14px;border-radius:12px}
+  .sec-h .hint{display:none}
+  input,select,textarea{font-size:16px}
+  #scan-form{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  #scan-form>.grow,#scan-form>#scan-btn{grid-column:1/-1}
+  #scan-form button{white-space:normal;min-height:48px;line-height:1.2}
+  .cats .check{min-height:42px;padding:0 12px;font-size:14px}
+  #filters{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  #filters>label{min-width:0}#filters select,#filters input{width:100%}
+  #filters>.grow{grid-column:1/-1}
+  #filters>.check{justify-content:center}
+  .tabs2{display:grid;grid-template-columns:1fr 1fr}.tabs2 button{min-width:0;min-height:48px}
+  .wrap{max-height:none;overflow:visible;border:0;background:none;border-radius:0}
+  table,tbody{display:block;min-width:0}
+  thead{display:none}
+  tr{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 12px;padding:14px;margin-bottom:10px;
+    border:1px solid var(--line2);border-radius:12px;background:rgba(10,10,13,.9)}
+  td{display:block;padding:0;border:0;min-width:0;overflow-wrap:anywhere}
+  td:nth-child(n+3){grid-column:1/-1}
+  td[data-l]:before{content:attr(data-l);display:block;font:10.5px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--mute);margin-bottom:5px}
+  td select,td input{width:100%;min-width:0;min-height:44px;font-size:16px}
+  td a.mini,td button{min-height:42px;padding:9px 12px;font-size:14px}
+  td:last-child>div{display:grid!important;grid-template-columns:1fr 1fr;min-width:0!important}
+  tr.pick:hover td{background:none}tr.pick:hover td:first-child{box-shadow:none}
+  dialog{width:100%;max-width:100%;max-height:92svh;margin:auto 0 0;border-radius:16px 16px 0 0;padding:18px 16px}
+  #me-login{display:none}
+}
 dialog{background:var(--card2);color:var(--ink);border:1px solid var(--line2);border-radius:16px;padding:24px;width:min(680px,92vw);
   box-shadow:0 40px 120px -20px rgba(0,0,0,.9),0 0 0 1px rgba(var(--acc-rgb),.06)}
 dialog[open]{animation:dlg .45s var(--e2)}
@@ -2119,7 +2337,8 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true" fill="currentColor"><circle cx="9" cy="5" r="2.7"/><circle cx="16.5" cy="5" r="2.7"/><circle cx="24" cy="5" r="2.7"/><circle cx="24" cy="10.5" r="2.7"/><circle cx="16.5" cy="16" r="2.7"/><circle cx="9" cy="21.5" r="2.7"/><circle cx="9" cy="27" r="2.7"/><circle cx="16.5" cy="27" r="2.7"/><circle cx="24" cy="27" r="2.7"/></svg>
     Zorko
   </div>
-  <div id="stats">Заведений в базе: 0</div>
+  <div class="hdr-r"><div id="stats">Заведений в базе: 0</div>
+    <div id="me" hidden><span class="mono" id="me-login"></span><button type="button" id="logout-btn">Выйти</button></div></div>
 </header>
 
 <section class="hero" aria-label="Zorko">
@@ -2165,6 +2384,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     <label class="grow" style="flex-grow:3">Что вы предлагаете<input id="offer" placeholder="делаю сайты для местного бизнеса"></label>
     <label>Язык сообщений<select id="lang"><option value="ua">Українська</option><option value="ru">Русский</option></select></label>
   </div>
+  <div class="muted" id="invite-line" style="margin-top:10px" hidden></div>
   <div class="muted" style="margin-top:10px">Текст собирается под каждое заведение отдельно: по его виду, городу и тому, что нашлось у его сайта.</div>
 </div>
 </section>
@@ -2172,11 +2392,11 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 <section aria-label="Заведения" data-r>
 <div class="sec-h"><span class="mono">03 / 03</span><h2>Заведения</h2><span class="mono hint">нажмите на строку — соберётся текст</span></div>
 <div class="panel">
-  <div class="row" style="margin-bottom:12px" role="group" aria-label="Вкладки">
+  <div class="row tabs2" style="margin-bottom:12px" role="group" aria-label="Вкладки">
     <button type="button" id="tab-new" class="main">Новые</button>
     <button type="button" id="tab-base">База</button>
   </div>
-  <div class="row" style="margin-bottom:12px">
+  <div class="row" id="filters" style="margin-bottom:12px">
     <label>Сайт<select id="f-site">
       <option value="lead">Кому нужен сайт</option>
       <option value="none">Сайта нет совсем</option>
@@ -2271,11 +2491,12 @@ function el(tag, props, ...kids) {
 async function api(path, body) {
   const opt = body ? { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Zorko': '1' }, body: JSON.stringify(body) } : {};
   const r = await fetch(path, opt);
+  if (r.status === 401) { location.reload(); throw new Error('Войдите заново.'); }
   const j = await r.json();
   if (!r.ok) throw new Error(j.error || ('Ошибка ' + r.status));
   return j;
 }
-let tab = 'new', draftPlace = null, places = [], rev = -1, statuses = [], cats = [], ready = false, shown = PAGE_SIZE, toastTimer = 0;
+let me = null, tab = 'new', draftPlace = null, places = [], rev = -1, statuses = [], cats = [], ready = false, shown = PAGE_SIZE, toastTimer = 0;
 
 function toast(text) {
   const n = $('#toast'); n.textContent = text; n.classList.add('on');
@@ -2377,7 +2598,7 @@ function linkRow(p, cls) {
   return box.childNodes.length ? box : null;
 }
 function siteCell(p) {
-  const td = el('td');
+  const td = el('td', { 'data-l': 'Сайт' });
   if (p.site_state === 'none') td.append(el('span', { class: 'tag none', text: p.searched_at ? 'сайта нет, искали' : 'сайта нет в карте' }));
   else if (p.site_state === 'social') td.append(el('span', { class: 'tag none', text: 'только соцсеть' }));
   else if (p.site_state === 'found') td.append(el('span', { class: 'tag', text: 'сайт нашёлся: ' + (p.found_how || '') }));
@@ -2402,7 +2623,7 @@ function render() {
     const sel = el('select', { 'aria-label': 'Статус: ' + p.name, onchange: (e) => { p.status = e.target.value; save(p); } });
     for (const [v, t] of statuses) { const o = el('option', { value: v, text: t }); if (v === p.status) o.selected = true; sel.append(o); }
     const note = el('input', { value: p.note || '', 'aria-label': 'Заметка: ' + p.name, placeholder: 'заметка', onchange: (e) => { p.note = e.target.value; save(p); } });
-    const contacts = el('td');
+    const contacts = el('td', { 'data-l': 'Контакты' });
     for (const c of [p.phone, p.email, p.socials]) if (c) contacts.append(el('div', { text: c }));
     if (!contacts.childNodes.length) contacts.append(el('span', { class: 'muted', text: 'контактов на карте нет' }));
     const links = linkRow(p);
@@ -2418,7 +2639,7 @@ function render() {
         el('div', { text: p.name, style: 'font-weight:700;text-decoration:underline;text-underline-offset:3px' }),
         el('div', { class: 'muted', text: [p.kind, p.address, p.city].filter(Boolean).join(' · ') }),
         p.chain ? el('span', { class: 'tag', text: 'сеть' }) : null),
-      contacts, siteCell(p), el('td', null, sel), el('td', null, note),
+      contacts, siteCell(p), el('td', { 'data-l': 'Статус' }, sel), el('td', { 'data-l': 'Заметка' }, note),
       el('td', null, el('div', { style: 'display:flex;flex-direction:column;gap:6px;min-width:146px' },
         el('a', { class: 'mini', href: 'https://www.google.com/search?q=' + q, target: '_blank', rel: 'noopener noreferrer', text: 'Найти в Google' }),
         el('a', { class: 'mini', href: 'https://www.openstreetmap.org/' + encodeURI(p.id), target: '_blank', rel: 'noopener noreferrer', text: 'На карте' }),
@@ -2479,7 +2700,12 @@ function buildCats(list, saved) {
 async function refresh() {
   const s = await api('/api/state');
   if (!ready) {
-    ready = true; statuses = s.statuses; cats = s.categories;
+    ready = true; statuses = s.statuses; cats = s.categories; me = s.me;
+    if (me) {
+      $('#me').hidden = false; $('#me-login').textContent = me.login;
+      if (me.owner && me.invite) { $('#invite-line').hidden = false; $('#invite-line').textContent = 'Код приглашения для друзей: ' + me.invite; }
+      $('#job-msg').textContent = 'Выберите категории, введите город и нажмите «Найти заведения».';
+    }
     let saved = null;
     try { saved = JSON.parse(s.settings.ui || 'null'); } catch (e) {}
     buildCats(cats, saved && saved.cats);
@@ -2539,6 +2765,14 @@ $('#ping-btn').addEventListener('click', () => act(async () => { await api('/api
 $('#csv-btn').addEventListener('click', () => act(async () => {
   const ids = visible().map((p) => p.id);
   if (!ids.length) throw new Error('Показывать нечего: измените фильтры.');
+  if (me) {  // на сервере файл скачивается в телефон или браузер
+    const r = await fetch('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Zorko': '1' }, body: JSON.stringify({ ids }) });
+    if (!r.ok) throw new Error('Не получилось выгрузить.');
+    const a = el('a', { href: URL.createObjectURL(await r.blob()), download: 'zorko.csv' });
+    document.body.append(a); a.click(); a.remove();
+    toast('Скачано строк: ' + ids.length);
+    return;
+  }
   const j = await api('/api/export-file', { ids });
   toast('Сохранено строк: ' + j.rows + '. Файл: ' + j.path);
 }));
@@ -2566,6 +2800,7 @@ $('#clear-btn').addEventListener('click', () => $('#clear-dlg').showModal());
 $('#clear-no').addEventListener('click', () => $('#clear-dlg').close());
 $('#clear-yes').addEventListener('click', () => act(async () => { await api('/api/clear', {}); $('#clear-dlg').close(); toast('База очищена'); }));
 $('#more-btn').addEventListener('click', () => { shown += PAGE_SIZE; render(); });
+$('#logout-btn').addEventListener('click', () => act(async () => { await api('/api/logout', {}); location.reload(); }));
 // Перешли по любой ссылке заведения — оно уходит из «Новых» во вкладку «База».
 function toBase(p) {
   if (!p || p.status !== 'new') return;
@@ -2779,6 +3014,72 @@ tick();
 </script>
 </body>
 </html>
+"""
+
+
+LOGIN_PAGE = r"""<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#030303"><title>Zorko — вход</title>
+<style>
+:root{color-scheme:dark;--bg:#030303;--ink:#F2F2F6;--ink2:#C6C7D2;--mute:#8E8FA0;--line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);
+  --acc:#FF8F8F;--acc2:#FF3030;--acc-rgb:255,120,120;--bad:#FF6B6B;--font:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Roboto,sans-serif;
+  --mono:"Cascadia Mono","JetBrains Mono",Consolas,ui-monospace,monospace}
+*{box-sizing:border-box}
+body{margin:0;min-height:100svh;display:grid;place-items:center;padding:24px 16px;color:var(--ink);font:15px/1.5 var(--font);
+  background:radial-gradient(900px 600px at 85% 10%,rgba(var(--acc-rgb),.10),transparent 60%),
+  repeating-linear-gradient(90deg,rgba(255,255,255,.035) 0 7px,transparent 7px 9px),var(--bg)}
+.card{width:min(420px,100%);background:rgba(9,9,11,.9);backdrop-filter:blur(16px);border:1px solid var(--line);border-radius:16px;padding:26px 22px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:650;margin-bottom:22px}.brand svg{color:var(--acc)}
+h1{font:650 30px/1.05 var(--font);letter-spacing:-.03em;margin:0 0 6px}.sub{color:var(--mute);margin:0 0 20px;font-size:14px}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:18px;padding:4px;border:1px solid var(--line);border-radius:10px}
+.tabs button{border:0;background:none;color:var(--mute);min-height:40px;border-radius:7px;font:600 14px var(--font);cursor:pointer}
+.tabs button[aria-pressed=true]{background:var(--ink);color:#0a0a0c}
+label{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font:11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
+input{font:16px var(--font);color:var(--ink);background:rgba(255,255,255,.03);border:1px solid var(--line2);border-radius:8px;padding:11px 13px;min-height:48px;width:100%}
+input:focus{outline:none;border-color:rgba(var(--acc-rgb),.7);box-shadow:0 0 0 4px rgba(var(--acc-rgb),.12)}
+.go{width:100%;min-height:50px;margin-top:6px;border:0;border-radius:8px;background:var(--ink);color:#0a0a0c;font:650 15px var(--font);cursor:pointer}
+.go:disabled{opacity:.5}.err{color:var(--bad);font-size:14px;min-height:20px;margin-top:10px}
+[hidden]{display:none!important}
+</style></head><body>
+<main class="card">
+  <div class="brand"><svg width="22" height="22" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><circle cx="9" cy="5" r="2.7"/><circle cx="16.5" cy="5" r="2.7"/><circle cx="24" cy="5" r="2.7"/><circle cx="24" cy="10.5" r="2.7"/><circle cx="16.5" cy="16" r="2.7"/><circle cx="9" cy="21.5" r="2.7"/><circle cx="9" cy="27" r="2.7"/><circle cx="16.5" cy="27" r="2.7"/><circle cx="24" cy="27" r="2.7"/></svg>Zorko</div>
+  <h1 id="h">Вход</h1><p class="sub" id="sub">Заведения без сайта — по городам.</p>
+  <div class="tabs" role="group"><button type="button" id="t-in" aria-pressed="true">Вход</button><button type="button" id="t-up" aria-pressed="false">Регистрация</button></div>
+  <form id="f" autocomplete="on">
+    <label>Логин<input id="login" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+    <label>Пароль<input id="password" name="password" type="password" autocomplete="current-password" required></label>
+    <label id="inv-l" hidden>Код приглашения<input id="invite" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+    <button class="go" id="go" type="submit">Войти</button>
+    <div class="err" id="err" role="alert"></div>
+  </form>
+</main>
+<script>
+let mode = 'in';
+const $ = (q) => document.querySelector(q);
+function setMode(m) {
+  mode = m;
+  $('#t-in').setAttribute('aria-pressed', m === 'in'); $('#t-up').setAttribute('aria-pressed', m === 'up');
+  $('#inv-l').hidden = m === 'in'; $('#invite').required = m === 'up';
+  $('#h').textContent = m === 'in' ? 'Вход' : 'Регистрация';
+  $('#sub').textContent = m === 'in' ? 'Заведения без сайта — по городам.' : 'Код приглашения даёт владелец Zorko. Пароль — от 8 символов.';
+  $('#go').textContent = m === 'in' ? 'Войти' : 'Создать аккаунт';
+  $('#password').autocomplete = m === 'in' ? 'current-password' : 'new-password';
+  $('#err').textContent = '';
+}
+$('#t-in').onclick = () => setMode('in'); $('#t-up').onclick = () => setMode('up');
+$('#f').onsubmit = async (e) => {
+  e.preventDefault(); $('#go').disabled = true; $('#err').textContent = '';
+  try {
+    const r = await fetch(mode === 'in' ? '/api/login' : '/api/register', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Zorko': '1' },
+      body: JSON.stringify({ login: $('#login').value, password: $('#password').value, invite: $('#invite').value }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || ('Ошибка ' + r.status));
+    location.reload();
+  } catch (err) { $('#err').textContent = err.message; $('#go').disabled = false; }
+};
+</script>
+</body></html>
 """
 
 
