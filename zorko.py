@@ -369,6 +369,14 @@ def map_link(row):
 
 
 CATEGORY_KEYS = {c[0] for c in CATEGORIES} | {"other"}
+# До заведения реально можно достучаться: есть телефон, почта или живая соцсеть кроме Facebook
+# (страница в Facebook — чаще всего заброшенная, последний пост лет пять назад).
+# И не все проверенные соцсети мёртвые при отсутствии телефона.
+REACHABLE_SQL = ("(coalesce(phone,'')<>'' OR coalesce(email,'')<>'' OR coalesce(instagram,'')<>'' "
+                 "OR socials LIKE '%instagram%' OR socials LIKE '%telegram%' OR socials LIKE '%viber%' "
+                 "OR socials LIKE '%whatsapp%' OR socials LIKE '%tiktok%' OR socials LIKE '%taplink%' "
+                 "OR socials LIKE '%linktr.ee%')"
+                 " AND NOT (coalesce(phone,'')='' AND social_check LIKE '%\"dead\"%' AND social_check NOT LIKE '%\"ok\"%')")
 
 
 def list_filter(q, uid=0):
@@ -415,6 +423,7 @@ def list_filter(q, uid=0):
     if level:
         for lst in (tab_conds, conds):
             lst.append("coalesce(ov_conf,0)>=%.2f" % level)
+            lst.append(REACHABLE_SQL)
     niches = [c for c in (q.get("cats") or "").split(",") if c in CATEGORY_KEYS]
     if q.get("cats") and q.get("cats") != "all":
         mark = "cat IN (%s)" % ",".join("?" * len(niches)) if niches else "1=0"
@@ -3896,6 +3905,7 @@ function linksFor(p) {
     const h = handleOf(value); if (!h) continue;
     const net = NET[key];
     if (sc[key] === 'dead' && key === 'telegram') continue;  // аккаунта нет — пусть будет Telegram по номеру
+    if (key === 'facebook' || key === 'fb.com' || key === 'www.fb.com') continue;  // заброшенные страницы только мешают
     if (net) add(net[0], h.url || (net[1] + h.name), sc[key]);
     else if (h.url) add(key, h.url, sc[key]);
   }
@@ -3952,7 +3962,8 @@ function render() {
     for (const [v, t] of statuses) { const o = el('option', { value: v, text: t }); if (v === p.status) o.selected = true; sel.append(o); }
     const note = el('input', { value: p.note || '', 'aria-label': 'Заметка: ' + p.name, placeholder: 'заметка', onchange: (e) => { p.note = e.target.value; save(p); } });
     const contacts = el('td', { 'data-l': 'Контакты' });
-    for (const c of [p.phone, p.email, p.socials]) if (c) contacts.append(el('div', { text: c }));
+    const soc = String(p.socials || '').split(';').map((x) => x.trim()).filter((x) => x && !/^(facebook|fb[.:]|www[.]fb)/i.test(x)).join('; ');
+    for (const c of [p.phone, p.email, soc]) if (c) contacts.append(el('div', { text: c }));
     if (!contacts.childNodes.length) contacts.append(el('span', { class: 'muted', text: 'контактов на карте нет' }));
     const links = linkRow(p);
     if (links) contacts.append(links);
