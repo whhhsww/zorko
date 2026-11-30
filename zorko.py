@@ -2402,6 +2402,7 @@ a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rg
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 html[data-theme=storm]{--acc:#A8CCFF;--acc2:#5B95FF;--acc-rgb:150,195,255;--acc-ink:#06101f}
 html[data-theme=sakura]{--acc:#FFB0CA;--acc2:#FF6FA0;--acc-rgb:255,160,195;--acc-ink:#24060f}
+html[data-theme=matrix]{--acc:#5CFF8A;--acc2:#00C853;--acc-rgb:80,255,140;--acc-ink:#021a09}
 html[data-theme] .veil{background:linear-gradient(90deg,rgba(3,3,3,.72) 0,rgba(3,3,3,.5) 38%,rgba(3,3,3,.12) 75%,rgba(3,3,3,0) 100%)}
 @media (max-width:760px){html[data-theme] .veil{background:rgba(3,3,3,.35)}}
 #me{display:flex;align-items:center;gap:10px}#me button{min-height:36px;padding:6px 12px;font-size:13px}
@@ -2481,7 +2482,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   </div>
   <div class="hdr-r"><div id="stats">Заведений в базе: 0</div>
     <div class="look"><label class="vh" for="theme">Оформление</label>
-      <select id="theme"><option value="grid">Сетка</option><option value="storm">Гроза</option><option value="sakura">Сакура</option></select>
+      <select id="theme"><option value="grid">Сетка</option><option value="storm">Гроза</option><option value="sakura">Сакура</option><option value="matrix">Матрица</option></select>
       <div id="snd-wrap" hidden><button type="button" id="snd" aria-expanded="false" aria-controls="mix" title="Громкость дождя"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path class="w" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/><path class="x" d="m16 9 6 6m0-6-6 6"/></svg></button>
         <div id="mix" class="mix" hidden role="group" aria-label="Звук дождя">
           <div class="mix-h"><span class="mono">Дождь</span><span class="mono" id="vol-n">30%</span></div>
@@ -3065,7 +3066,7 @@ tick();
   addEventListener('scroll', () => { scrollAt = performance.now(); }, { passive: true });
   let THEME = 'grid';
   try { THEME = localStorage.getItem('zorko-theme') || 'grid'; } catch (e) {}
-  if (!['grid', 'storm', 'sakura'].includes(THEME)) THEME = 'grid';
+  if (!['grid', 'storm', 'sakura', 'matrix'].includes(THEME)) THEME = 'grid';
   let px = -9999, py = -9999, ppx = -9999, ppy = -9999, pAt = 0, lastT = 0;
   const onPtr = (e) => { px = e.clientX; py = e.clientY; pAt = performance.now(); };
   addEventListener('pointermove', onPtr, { passive: true });
@@ -3346,16 +3347,63 @@ tick();
     cx.globalAlpha = 1;
   }
 
+  // Матрица: зелёный цифровой дождь. След не перерисовываем — каждый кадр слегка
+  // затемняем экран и дописываем только новые символы, поэтому это почти бесплатно.
+  let mCols = [], mFont = 16, mCleared = false;
+  const MGLYPH = 'アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン0123456789ZORKO:.=*+<>¦';
+  const glyph = () => MGLYPH[(Math.random() * MGLYPH.length) | 0];
+  function newCol(anywhere) { return { y: anywhere ? rnd(-H / mFont, H / mFont) : rnd(-30, -1), v: rnd(7, 20), head: '' }; }
+  function makeMatrix() {
+    mFont = W < 760 ? 14 : 16;
+    mCols = Array.from({ length: Math.ceil(W / mFont) }, () => newCol(true));
+    mCleared = false;
+  }
+  function drawMatrix(now, dt) {
+    if (!mCleared) { cx.globalAlpha = 1; cx.fillStyle = '#000'; cx.fillRect(0, 0, W, H); mCleared = true; }
+    cx.globalAlpha = 1;
+    cx.fillStyle = 'rgba(0,0,0,' + Math.min(1, dt * 3.2) + ')';  // хвосты гаснут примерно за секунду
+    cx.fillRect(0, 0, W, H);
+    cx.font = mFont + 'px "MS Gothic","Yu Gothic","Hiragino Kaku Gothic Pro",ui-monospace,monospace';
+    cx.textBaseline = 'top';
+    const busy = document.body.classList.contains('busy') ? 1.4 : 1, near = now - pAt < 1200;
+    for (let i = 0; i < mCols.length; i++) {
+      const c = mCols[i], x = i * mFont;
+      const boost = near && Math.abs(x - px) < 110 ? 2.3 : 1;  // у курсора поток ускоряется
+      const from = Math.floor(c.y);
+      c.y += c.v * dt * busy * boost;
+      const to = Math.floor(c.y);
+      for (let k = from; k < to; k++) {
+        const yy = k * mFont;
+        if (yy < -mFont || yy > H) continue;
+        cx.fillStyle = '#000'; cx.fillRect(x, yy, mFont, mFont);  // бывшая голова становится зелёной
+        cx.fillStyle = 'rgba(70,255,140,.85)'; cx.fillText(c.head || glyph(), x, yy);
+      }
+      if (to !== from) {
+        const yy = to * mFont;
+        c.head = glyph();
+        if (yy >= -mFont && yy <= H) { cx.fillStyle = '#e8ffef'; cx.fillText(c.head, x, yy); }
+      }
+      if (to * mFont > H + rnd(0, H * .5)) Object.assign(mCols[i], newCol(false));
+    }
+    // редкое мерцание: случайные символы на экране меняются
+    cx.fillStyle = 'rgba(60,220,120,.55)';
+    for (let k = 0; k < 4; k++) {
+      const i = (Math.random() * mCols.length) | 0, yy = ((Math.random() * H / mFont) | 0) * mFont;
+      cx.fillText(glyph(), i * mFont, yy);
+    }
+  }
+
   function themeResize() {
     if (THEME === 'storm') { makeRain(); makeFog(); }
     if (THEME === 'sakura') makeSakura();
+    if (THEME === 'matrix') makeMatrix();
   }
   function drawTheme(now) {
     const dt = Math.min(.05, lastT ? (now - lastT) / 1000 : .016); lastT = now;
-    if (THEME === 'storm') drawStorm(now, dt); else drawSakura(now, dt);
+    if (THEME === 'storm') drawStorm(now, dt); else if (THEME === 'matrix') drawMatrix(now, dt); else drawSakura(now, dt);
   }
   function setTheme(v) {
-    THEME = ['grid', 'storm', 'sakura'].includes(v) ? v : 'grid';
+    THEME = ['grid', 'storm', 'sakura', 'matrix'].includes(v) ? v : 'grid';
     if (THEME === 'grid') document.documentElement.removeAttribute('data-theme');
     else document.documentElement.dataset.theme = THEME;
     try { localStorage.setItem('zorko-theme', THEME); } catch (e) {}
