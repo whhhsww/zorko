@@ -245,6 +245,7 @@ COLUMNS = [
     ("hidden_why", "TEXT DEFAULT ''"),
     ("ov_id", "TEXT DEFAULT ''"),  # совпавшая запись из Overture Maps
     ("area", "TEXT DEFAULT ''"),   # город, в поиске которого нашлось заведение (по нему — «мои города»)
+    ("cat", "TEXT DEFAULT ''"),    # ниша: ключ из CATEGORIES (food, beauty ...)
 ]
 
 
@@ -337,6 +338,9 @@ def map_link(row):
     return "https://www.openstreetmap.org/" + row["id"]
 
 
+CATEGORY_KEYS = {c[0] for c in CATEGORIES} | {"other"}
+
+
 def list_filter(q, uid=0):
     """Фильтры списка из окна -> условия SQL. Отдельно — условия без вкладки (для счётчиков вкладок)."""
     conds, args = [], []
@@ -377,6 +381,12 @@ def list_filter(q, uid=0):
         tab_conds.append("status<>'new'")
     elif q.get("tab", "new") == "new":
         tab_conds.append("status='new'")
+    niches = [c for c in (q.get("cats") or "").split(",") if c in CATEGORY_KEYS]
+    if q.get("cats") and q.get("cats") != "all":
+        mark = "cat IN (%s)" % ",".join("?" * len(niches)) if niches else "1=0"
+        for lst, a in ((tab_conds, tab_args), (conds, args)):
+            lst.append(mark)
+            a.extend(niches)
     order = {"name": "lc(name)", "city": "city, score DESC", "new": "found_at DESC, score DESC"}.get(
         q.get("sort"), "score DESC, lc(name)")
     return tab_conds, tab_args, conds, args, order
@@ -924,6 +934,42 @@ KIND_RU.setdefault('bathroom_furnishing', 'сантехника')
 KIND_RU.setdefault('medical_supply', 'медтовары')
 
 
+def _cat_rule(f):
+    m = re.match(r'\["([^"]+)"(?:(=|~)"([^"]*)")?\]', f)
+    key, op, val = m.groups()
+    if op == "~":
+        return key, re.compile(val)
+    if op == "=":
+        return key, re.compile("^" + re.escape(val) + "$")
+    return key, None
+
+
+CAT_RULES = [(key, [_cat_rule(f) for f in flt]) for key, _title, flt in CATEGORIES]
+
+
+def osm_cat(tags):
+    """Ниша заведения по его тегам — по тем же правилам, по которым его ищут."""
+    for key, rules in CAT_RULES:
+        for tag, rx in rules:
+            value = tags.get(tag)
+            if value and (rx is None or rx.search(value)):
+                return key
+    return "other"
+
+
+def guess_cat(kind, place_id):
+    """Ниша для заведений, сохранённых до появления ниш: по виду («кафе», «аптека»)."""
+    if str(place_id).startswith("ov/"):
+        raw = next((k for k, v in OV_KIND.items() if v == kind), (kind or "").replace(" ", "_"))
+        return ov_category(raw, "") or "other"
+    raw = next((k for k, v in KIND_RU.items() if v == kind), kind or "")
+    for key, rules in CAT_RULES:
+        for _tag, rx in rules:
+            if rx is not None and rx.search(raw):
+                return key
+    return "shops" if raw else "other"  # всё прочее из карты попало в поиск через «магазины»
+
+
 def parse_element(el):
     tags = el.get("tags") or {}
     name = tags.get("name") or tags.get("name:ru") or tags.get("name:uk") or tags.get("name:en")
@@ -962,6 +1008,7 @@ def parse_element(el):
         "site_state": site_state(website),
         "instagram": instagram_handle(insta),
         "wikidata": qid if re.match(r"^Q\d+$", qid) else "",
+        "cat": osm_cat(tags),
     }
 
 
@@ -976,7 +1023,7 @@ def save_places(elements, city, cc):
                 continue
             p["city"] = p["city"] or city
             p["cc"] = cc
-            touched.append((city, p["id"]))
+            touched.append((city, p["cat"], p["id"]))
             old = con.execute("SELECT issues, website, found_site FROM places WHERE id=?", (p["id"],)).fetchone()
             if old is None:
                 # дубль: то же название в пределах 150 метров (точка и здание отмечены дважды)
@@ -1012,7 +1059,7 @@ def save_places(elements, city, cc):
                     chain=:chain,site_state=:site_state,wikidata=:wikidata,score=:score,
                     instagram=CASE WHEN :instagram<>'' THEN :instagram ELSE instagram END WHERE id=:id""",
                             dict(p, issues=json.dumps(p["issues"], ensure_ascii=False)))
-        con.executemany("UPDATE places SET area=? WHERE id=?", touched)
+        con.executemany("UPDATE places SET area=?, cat=? WHERE id=?", touched)
     bump()
     return added
 
@@ -1814,9 +1861,11 @@ def merge_overture(box, city, cc, cat_keys):
             if o["ov_id"]:
                 by_ov[o["ov_id"]] = o
         for r in rows:
-            if ov_category(r["cat"], r["hier"]) not in keys:
+            niche = ov_category(r["cat"], r["hier"])
+            if niche not in keys:
                 continue
             p = ov_place(r, city, cc)
+            p["cat"] = niche
             if not (p["phone"] or p["email"] or p["socials"] or p["website"]) or not p["name"]:
                 continue  # написать некуда — такой лид бесполезен
             match = by_ov.get(r["id"])
@@ -1842,7 +1891,7 @@ def merge_overture(box, city, cc, cat_keys):
                 VALUES(:id,:name,:kind,:lat,:lon,:address,:city,:cc,:phone,:email,:website,:socials,:hours,
                 :chain,:site_state,:wikidata,:instagram,:issues,:score,'new','',:found_at,0,'',:ov_id)""",
                         dict(p, found_at=now))
-            con.execute("UPDATE places SET area=? WHERE id=?", (city, p["id"]))
+            con.execute("UPDATE places SET area=?, cat=? WHERE id=?", (city, p["cat"], p["id"]))
             added += 1
             o = dict(p, found_site="", tk=tkey(p["name"]))
             grid.setdefault(cell(p["lat"], p["lon"]), []).append(o)
@@ -3198,6 +3247,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
       <option value="new">Сначала новые</option>
     </select></label>
     <label class="grow">Поиск по названию и адресу<input id="f-text" type="search"></label>
+    <label>Ниша<select id="f-cat"><option value="">Как в поиске</option><option value="all">Все ниши</option></select></label>
     <label>Контакты<select id="f-contact"><option value="">Любые</option><option value="any">Есть хоть какой-то</option><option value="phone">Есть телефон</option><option value="insta">Есть Instagram</option></select></label>
     <label class="check"><input id="f-chain" type="checkbox" checked> Скрыть сети</label>
     <label class="check"><input id="f-hidden" type="checkbox"> Показать скрытые</label>
@@ -3334,7 +3384,7 @@ function uiState() {
   return {
     cats: [...document.querySelectorAll('[data-cat]')].filter((c) => c.checked).map((c) => c.dataset.cat),
     city: $('#city').value, site: $('#f-site').value, sort: $('#f-sort').value,
-    contact: $('#f-contact').value, chain: $('#f-chain').checked, tab
+    contact: $('#f-contact').value, chain: $('#f-chain').checked, tab, niche: $('#f-cat').value
   };
 }
 function saveUi() { api('/api/settings', { ui: JSON.stringify(uiState()) }).catch(() => {}); }
@@ -3342,7 +3392,14 @@ function saveUi() { api('/api/settings', { ui: JSON.stringify(uiState()) }).catc
 function filterParams() {
   return { tab, site: $('#f-site').value, status: $('#f-status').value, city: $('#f-city').value,
     text: $('#f-text').value.trim(), contact: $('#f-contact').value, chain: $('#f-chain').checked ? 1 : 0,
-    hidden: $('#f-hidden').checked ? 1 : 0, sort: $('#f-sort').value };
+    hidden: $('#f-hidden').checked ? 1 : 0, sort: $('#f-sort').value, cats: nicheParam() };
+}
+// Какие ниши показывать: «как в поиске» — отмеченные галочками в поиске, или выбранная одна / все.
+function nicheParam() {
+  const v = $('#f-cat').value;
+  if (v) return v;
+  const on = [...document.querySelectorAll('[data-cat]')].filter((c) => c.checked).map((c) => c.dataset.cat);
+  return on.length ? on.join(',') : 'all';
 }
 function safeLink(url) {
   const u = /^https?:\/\//i.test(url) ? url : 'http://' + url;
@@ -3665,15 +3722,17 @@ function initUsers() {
 let textTimer = 0;
 function minutes(sec) { return sec < 90 ? 'меньше двух минут' : 'примерно ' + Math.round(sec / 60) + ' мин'; }
 function buildCats(list, saved) {
+  const fc = $('#f-cat');
+  if (fc.options.length <= 2) for (const [key, title] of list) fc.append(el('option', { value: key, text: title }));
   const box = $('#cats');
   box.replaceChildren();
   for (const [key, title] of list) {
-    const input = el('input', { type: 'checkbox', 'data-cat': key, onchange: saveUi });
+    const input = el('input', { type: 'checkbox', 'data-cat': key, onchange: () => { saveUi(); if (!$('#f-cat').value) { places = []; reload(); } } });
     if (saved && saved.length ? saved.includes(key) : true) input.checked = true;
     box.append(el('label', { class: 'check' }, input, el('span', { text: title })));
   }
   box.append(el('label', { class: 'check' }, el('input', {
-    type: 'checkbox', onchange: (e) => { for (const c of document.querySelectorAll('[data-cat]')) c.checked = e.target.checked; saveUi(); }
+    type: 'checkbox', onchange: (e) => { for (const c of document.querySelectorAll('[data-cat]')) c.checked = e.target.checked; saveUi(); if (!$('#f-cat').value) { places = []; reload(); } }
   }), el('span', { text: 'Выбрать все' })));
 }
 async function refresh() {
@@ -3698,6 +3757,7 @@ async function refresh() {
       $('#f-site').value = saved.site || 'lead'; $('#f-sort').value = saved.sort || 'score';
       $('#f-contact').value = saved.contact || ''; $('#f-chain').checked = saved.chain !== false;
       tab = saved.tab === 'base' ? 'base' : 'new';
+      if (saved.niche) $('#f-cat').value = saved.niche;
     }
   }
   const j = s.job, pct = j.total ? Math.round(100 * j.done / j.total) : 0;
@@ -3812,7 +3872,7 @@ function updTabs() {
   for (const [id, k] of [['#tab-new', 'new'], ['#tab-base', 'base']]) { $(id).classList.toggle('main', tab === k); $(id).setAttribute('aria-pressed', String(tab === k)); }
 }
 for (const [id, k] of [['#tab-new', 'new'], ['#tab-base', 'base']]) $(id).addEventListener('click', () => { tab = k; places = []; updTabs(); reload(); saveUi(); });
-for (const id of ['#f-site', '#f-status', '#f-chain', '#f-city', '#f-sort', '#f-contact', '#f-hidden']) {
+for (const id of ['#f-site', '#f-status', '#f-chain', '#f-city', '#f-sort', '#f-contact', '#f-hidden', '#f-cat']) {
   $(id).addEventListener('change', () => { places = []; reload(); saveUi(); });
 }
 $('#f-text').addEventListener('input', () => { clearTimeout(textTimer); textTimer = setTimeout(() => { places = []; reload(); }, 300); });
@@ -4616,8 +4676,17 @@ $('#f').onsubmit = async (e) => {
 """
 
 
+def fill_cats():
+    """Один раз размечает нишей заведения, найденные до появления ниш."""
+    with DB_LOCK, db() as con:
+        rows = con.execute("SELECT id, kind FROM places WHERE coalesce(cat,'')=''").fetchall()
+        con.executemany("UPDATE places SET cat=? WHERE id=?", [(guess_cat(r["kind"], r["id"]), r["id"]) for r in rows])
+        con.execute("CREATE INDEX IF NOT EXISTS places_cat ON places(cat)")
+
+
 def main():
     init_db()
+    fill_cats()
     dedupe()
     try:
         server = ThreadingHTTPServer((HOST, PORT), Handler)
