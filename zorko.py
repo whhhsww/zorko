@@ -294,6 +294,10 @@ def global_setting(key):
 
 # Заведение глазами конкретного человека: общие данные карты + его статус, заметка и «скрыть».
 OWN_COLS = ("status", "note", "hidden", "hidden_why")
+# Поля, которые нужны окну для списка: координаты, часы и служебное не гоняем — список в разы легче.
+LIST_FIELDS = ("id", "name", "kind", "address", "city", "phone", "email", "socials", "site", "site_state", "issues",
+               "status", "note", "hidden", "hidden_why", "instagram", "chain", "score", "found_how", "found_at",
+               "checked_at", "searched_at")
 PLACE_SELECT = ("SELECT p.id, " + ", ".join("p." + c for c, _ in COLUMNS if c not in OWN_COLS) +
                 """, COALESCE(m.status, 'new') AS status, COALESCE(m.note, '') AS note,
     CASE WHEN m.hidden=1 THEN 1 WHEN m.hidden=-1 THEN 0 ELSE p.hidden END AS hidden,
@@ -2111,10 +2115,13 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/api/places":
             with db() as con:
                 rows = [dict(r) for r in con.execute(PLACE_SELECT, (uid,))]
+            slim = []
             for r in rows:
                 r["issues"] = json.loads(r["issues"] or "[]")
                 r["site"] = r["website"] or r["found_site"] or ""
-            self.reply(200, {"rev": REV[0], "places": rows})
+                slim.append({k: r[k] for k in LIST_FIELDS})
+            body = json.dumps({"rev": REV[0], "places": slim}, ensure_ascii=False, separators=(",", ":"))
+            self.reply(200, body.encode("utf-8"))
         elif url.path == "/api/draft":
             with db() as con:
                 p = con.execute(PLACE_SELECT + "WHERE p.id=?", (uid, query.get("id", [""])[0])).fetchone()
@@ -2249,7 +2256,7 @@ PAGE = r"""<!doctype html>
 <style>
 :root{
   color-scheme:dark;
-  --bg:#030303;--card:rgba(9,9,11,.74);--card2:#0c0c0f;
+  --bg:#030303;--card:rgba(9,9,11,.9);--card2:#0c0c0f;
   --ink:#F2F2F6;--ink2:#C6C7D2;--mute:#8E8FA0;
   --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.16);
   --acc:#FF8F8F;--acc2:#FF3030;--acc-rgb:255,120,120;--acc-ink:#1a0707;
@@ -2285,7 +2292,7 @@ main{position:relative;z-index:1;max-width:1560px;margin:0 auto;padding:0 var(--
 header{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;
   padding:18px 0;margin:0 calc(-1 * var(--gut));padding-left:var(--gut);padding-right:var(--gut);
   transition:background .3s,backdrop-filter .3s,border-color .3s;border-bottom:1px solid transparent}
-header.sc{background:rgba(3,3,3,.72);backdrop-filter:blur(14px) saturate(1.2);border-bottom-color:var(--line)}
+header.sc{background:rgba(5,5,7,.94);border-bottom-color:var(--line)}
 .brand{display:flex;align-items:center;gap:10px;font-weight:650;font-size:15px;letter-spacing:-.005em}
 .brand svg{color:var(--acc);transition:transform .6s var(--e2)}
 .brand:hover svg{transform:rotate(90deg)}
@@ -2300,7 +2307,7 @@ header.sc{background:rgba(3,3,3,.72);backdrop-filter:blur(14px) saturate(1.2);bo
 .wd>span{display:inline-block;transform:translateY(115%);transition:transform 1.2s var(--e2)}
 .in .wd>span{transform:none}
 .tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-top:18px}
-.tile{background:rgba(5,5,7,.78);backdrop-filter:blur(10px);padding:16px 18px;display:flex;flex-direction:column;gap:6px;transition:background .3s}
+.tile{background:rgba(7,7,9,.9);padding:16px 18px;display:flex;flex-direction:column;gap:6px;transition:background .3s}
 .tile:hover{background:rgba(14,14,18,.9)}
 .tile b{font:600 clamp(26px,2.6vw,38px)/1 var(--disp);letter-spacing:-.03em;font-variant-numeric:tabular-nums}
 .tile.hot b{color:var(--acc)}
@@ -2314,7 +2321,7 @@ header.sc{background:rgba(3,3,3,.72);backdrop-filter:blur(14px) saturate(1.2);bo
 .sec-h{display:flex;align-items:baseline;gap:14px;margin:0 0 14px;flex-wrap:wrap}
 .sec-h h2{font:650 clamp(20px,1.8vw,26px)/1.1 var(--disp);letter-spacing:-.02em;margin:0}
 .sec-h .hint{margin-left:auto;text-transform:none;letter-spacing:.02em}
-.panel{position:relative;background:var(--card);backdrop-filter:blur(16px) saturate(1.15);border:1px solid var(--line);border-radius:14px;padding:20px}
+.panel{position:relative;background:var(--card);contain:layout paint;border:1px solid var(--line);border-radius:14px;padding:20px}
 .panel:before{content:"";position:absolute;inset:-1px;border-radius:inherit;pointer-events:none;padding:1px;
   background:radial-gradient(420px circle at var(--mx,50%) var(--my,-200px),rgba(var(--acc-rgb),.45),transparent 60%);
   -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude}
@@ -2382,7 +2389,7 @@ a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rg
 #snd-wrap{position:relative}
 #snd{min-height:36px;width:40px;padding:0;display:grid;place-items:center}
 .mix{position:absolute;right:0;top:calc(100% + 8px);width:230px;padding:14px;border-radius:12px;background:rgba(12,12,16,.96);
-  border:1px solid var(--line2);box-shadow:0 20px 60px -10px rgba(0,0,0,.8);backdrop-filter:blur(14px);display:flex;flex-direction:column;gap:12px;z-index:10}
+  border:1px solid var(--line2);box-shadow:0 20px 60px -10px rgba(0,0,0,.8);display:flex;flex-direction:column;gap:12px;z-index:10}
 .mix-h{display:flex;justify-content:space-between}
 .mix #mute{min-height:38px;font-size:13px}
 #vol{-webkit-appearance:none;appearance:none;width:100%;height:28px;padding:0;border:0;background:none;min-height:0;cursor:pointer}
@@ -2419,7 +2426,8 @@ html[data-theme] .veil{background:linear-gradient(90deg,rgba(3,3,3,.72) 0,rgba(3
   .wrap{max-height:none;overflow:visible;border:0;background:none;border-radius:0}
   table,tbody{display:block;min-width:0}
   thead{display:none}
-  tr{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 12px;padding:14px;margin-bottom:10px;
+  tr{content-visibility:auto;contain-intrinsic-size:auto 430px;
+    display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 12px;padding:14px;margin-bottom:10px;
     border:1px solid var(--line2);border-radius:12px;background:rgba(10,10,13,.9)}
   td{display:block;padding:0;border:0;min-width:0;overflow-wrap:anywhere}
   td:nth-child(n+3){grid-column:1/-1}
@@ -2439,7 +2447,7 @@ dialog::backdrop{background:rgba(0,0,0,.62);backdrop-filter:blur(6px)}
 dialog h2{font-family:var(--disp);letter-spacing:-.02em}
 textarea{width:100%;min-height:240px;resize:vertical;line-height:1.55}
 #draft-tabs button.main{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}
-#toast{position:fixed;right:16px;bottom:16px;z-index:60;max-width:min(560px,90vw);padding:13px 16px 13px 18px;background:rgba(14,14,18,.92);backdrop-filter:blur(14px);
+#toast{position:fixed;right:16px;bottom:16px;z-index:60;max-width:min(560px,90vw);padding:13px 16px 13px 18px;background:rgba(14,14,18,.97);
   color:var(--ink);border:1px solid var(--line2);border-radius:10px;font-size:14px;opacity:0;transform:translateY(12px);pointer-events:none;
   transition:opacity .3s var(--eo),transform .45s var(--e2);overflow-wrap:anywhere;box-shadow:inset 3px 0 0 var(--acc),0 20px 60px -20px #000}
 #toast.on{opacity:1;transform:none}
@@ -2638,6 +2646,8 @@ async function api(path, body) {
   if (!r.ok) throw new Error(j.error || ('Ошибка ' + r.status));
   return j;
 }
+let lastScrollAt = 0, lastLoadAt = 0;
+addEventListener('scroll', () => { lastScrollAt = performance.now(); }, { passive: true });
 let me = null, tab = 'new', draftPlace = null, places = [], rev = -1, statuses = [], cats = [], ready = false, shown = PAGE_SIZE, toastTimer = 0;
 
 function toast(text) {
@@ -2881,7 +2891,10 @@ async function refresh() {
     (st.hidden ? ' · скрыто: ' + st.hidden : '');
   if (window.setTiles) window.setTiles(st, j);
   const editing = document.activeElement && document.activeElement.closest('#rows');
-  if (s.rev !== rev && !editing) await loadPlaces();
+  const now = performance.now(), calm = now - lastScrollAt > 1500;
+  if (s.rev !== rev && !editing && (rev < 0 || (calm && (!j.running || now - lastLoadAt > 10000)))) {
+    lastLoadAt = now; await loadPlaces();
+  }
 }
 async function tick() {
   try { await refresh(); }
@@ -2990,7 +3003,7 @@ tick();
   let W = 0, H = 0, DPR = 1, mx = -9999, my = -9999, sx = -9999, sy = -9999, last = 0, t0 = performance.now();
   const CW = 7, CH = 22, GAP = 2;
   function size() {
-    DPR = Math.min(1.5, window.devicePixelRatio || 1);
+    DPR = Math.min(innerWidth < 760 ? 1 : 1.5, window.devicePixelRatio || 1);  // на телефоне фон в обычном разрешении
     W = innerWidth; H = innerHeight;
     cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
     cx.setTransform(DPR, 0, 0, DPR, 0, 0);
@@ -3009,11 +3022,12 @@ tick();
   }
   function frame(now) {
     if (!RM) requestAnimationFrame(frame);
-    if (THEME !== 'grid') {  // гроза и сакура рисуются плавнее, 60 кадров
-      if (!document.hidden && now - last >= 15) { last = now; drawTheme(now); }
-      return;
-    }
-    if (document.hidden || now - last < 33) return; // ~30 кадров в секунду хватает
+    // Пока человек листает — фон почти не трогаем, вся сила уходит на прокрутку.
+    // Под списком фон закрыт вуалью, там хватает 15 кадров.
+    const deep = scrollY > innerHeight * 1.1, scrolling = now - scrollAt < 200;
+    const gap = scrolling ? (deep ? 1e9 : 50) : deep ? 66 : THEME === 'grid' ? 33 : 16;
+    if (document.hidden || now - last < gap - 1) return;
+    if (THEME !== 'grid') { last = now; drawTheme(now); return; }
     last = now;
     const busy = document.body.classList.contains('busy');
     const t = (now - t0) / 1000 * (busy ? 2.2 : 1);
@@ -3047,6 +3061,8 @@ tick();
     cx.globalAlpha = 1;
   }
   // ---------- оформление на выбор: сетка, гроза, сакура ----------
+  let scrollAt = 0;
+  addEventListener('scroll', () => { scrollAt = performance.now(); }, { passive: true });
   let THEME = 'grid';
   try { THEME = localStorage.getItem('zorko-theme') || 'grid'; } catch (e) {}
   if (!['grid', 'storm', 'sakura'].includes(THEME)) THEME = 'grid';
@@ -3063,6 +3079,7 @@ tick();
   }
 
   // Гроза: ливень, молнии, туман, который расходится под курсором или пальцем.
+  let skyS = null, skyH = 0, skyK = null, glowK = null, skyKW = '';
   let drops = [], bolt = null, flash = 0, nextBolt = 0, fogTex = null, fogCv = null, fogCx = null, clr = null, clrCx = null;
   const FS = 6;  // туман считаем в 6 раз мельче экрана — это быстро и всё равно мягко
   function newDrop(anywhere) {
@@ -3105,9 +3122,8 @@ tick();
   function drawStorm(now, dt) {
     const busy = document.body.classList.contains('busy');
     // небо
-    const sky = cx.createLinearGradient(0, 0, 0, H);
-    sky.addColorStop(0, '#04060b'); sky.addColorStop(1, '#0b111b');
-    cx.globalAlpha = 1; cx.fillStyle = sky; cx.fillRect(0, 0, W, H);
+    if (!skyS || skyH !== H) { skyS = cx.createLinearGradient(0, 0, 0, H); skyS.addColorStop(0, '#04060b'); skyS.addColorStop(1, '#0b111b'); skyH = H; skyK = null; }
+    cx.globalAlpha = 1; cx.fillStyle = skyS; cx.fillRect(0, 0, W, H);
     // молния: вспышка неба + ветвистый разряд (если человек не просил убрать анимации)
     if (!RM) {
       if (!nextBolt) nextBolt = now + rnd(2500, 6000);
@@ -3129,12 +3145,18 @@ tick();
     // дождь
     const wind = -.2, sp = busy ? 1.25 : 1;
     cx.lineCap = 'butt';
-    for (const d of drops) {
-      d.y += d.v * dt * sp; d.x += d.v * dt * sp * wind;
-      if (d.y - d.l > H || d.x < -140) Object.assign(d, newDrop(false));
-      cx.strokeStyle = 'rgba(175,195,225,' + (.12 + d.z * .38 + flash * .3) + ')';
-      cx.lineWidth = .6 + d.z * .9;
-      cx.beginPath(); cx.moveTo(d.x, d.y); cx.lineTo(d.x - d.l * wind, d.y - d.l); cx.stroke();
+    for (let layer = 0; layer < 3; layer++) {  // три слоя глубины — три мазка кистью на весь дождь
+      const z = (layer + .5) / 3;
+      cx.strokeStyle = 'rgba(175,195,225,' + (.12 + z * .38 + flash * .3) + ')';
+      cx.lineWidth = .6 + z * .9;
+      cx.beginPath();
+      for (const d of drops) {
+        if ((d.z * 3 | 0) !== layer) continue;
+        d.y += d.v * dt * sp; d.x += d.v * dt * sp * wind;
+        if (d.y - d.l > H || d.x < -140) Object.assign(d, newDrop(false));
+        cx.moveTo(d.x, d.y); cx.lineTo(d.x - d.l * wind, d.y - d.l);
+      }
+      cx.stroke();
     }
     // туман: медленно плывёт; где прошёл курсор или палец — расходится и потом снова затягивается
     const fw = fogCv.width, fh = fogCv.height;
@@ -3279,12 +3301,14 @@ tick();
     bokeh = Array.from({ length: 9 }, () => ({ x: rnd(0, W), y: rnd(0, H), r: rnd(40, 140), v: rnd(4, 12), a: rnd(.025, .06) }));
   }
   function drawSakura(now, dt) {
-    const sky = cx.createLinearGradient(0, 0, 0, H);
-    sky.addColorStop(0, '#0a0610'); sky.addColorStop(1, '#130a12');
-    cx.globalAlpha = 1; cx.fillStyle = sky; cx.fillRect(0, 0, W, H);
-    const glow = cx.createRadialGradient(W * .85, H * .05, 0, W * .85, H * .05, Math.max(W, H) * .7);
-    glow.addColorStop(0, 'rgba(255,150,190,.13)'); glow.addColorStop(1, 'rgba(255,150,190,0)');
-    cx.fillStyle = glow; cx.fillRect(0, 0, W, H);
+    if (!skyK || skyKW !== W + 'x' + H) {
+      skyK = cx.createLinearGradient(0, 0, 0, H); skyK.addColorStop(0, '#0a0610'); skyK.addColorStop(1, '#130a12');
+      glowK = cx.createRadialGradient(W * .85, H * .05, 0, W * .85, H * .05, Math.max(W, H) * .7);
+      glowK.addColorStop(0, 'rgba(255,150,190,.13)'); glowK.addColorStop(1, 'rgba(255,150,190,0)');
+      skyKW = W + 'x' + H;
+    }
+    cx.globalAlpha = 1; cx.fillStyle = skyK; cx.fillRect(0, 0, W, H);
+    cx.fillStyle = glowK; cx.fillRect(0, 0, W, H);
     for (const b of bokeh) {
       b.y -= b.v * dt; if (b.y < -b.r) { b.y = H + b.r; b.x = rnd(0, W); }
       const g = cx.createRadialGradient(b.x, b.y, 0, b.x, b.y, b.r);
@@ -3302,7 +3326,8 @@ tick();
       q.x += (q.vx + Math.sin(q.sw) * 30 + q.ex) * dt; q.y += (q.vy + q.ey) * dt;
       if (q.y > H + 30 || q.x > W + 60) Object.assign(q, newPetal(false), q.x > W + 60 ? { x: rnd(-60, W * .6) } : {});
       const s = q.s, sx2 = Math.cos(q.flip);
-      cx.save(); cx.translate(q.x, q.y); cx.rotate(q.rot); cx.scale(Math.abs(sx2) * .8 + .2, 1);
+      const sc = Math.abs(sx2) * .8 + .2, co = Math.cos(q.rot), si = Math.sin(q.rot);
+      cx.setTransform(DPR * co * sc, DPR * si * sc, -DPR * si, DPR * co, DPR * q.x, DPR * q.y);
       cx.globalAlpha = .55 + q.z * .4;
       cx.fillStyle = q.c;
       cx.beginPath();
@@ -3314,7 +3339,9 @@ tick();
       cx.fill();
       cx.globalAlpha *= .35; cx.fillStyle = '#ff8fb3';
       cx.beginPath(); cx.ellipse(0, s * .55, s * .16, s * .38, 0, 0, 6.28); cx.fill();
-      cx.restore();
+    }
+    cx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    {
     }
     cx.globalAlpha = 1;
   }
