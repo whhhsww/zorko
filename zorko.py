@@ -270,7 +270,8 @@ def init_db():
         for col, decl in (("blocked", "INTEGER DEFAULT 0"), ("last_seen", "TEXT"), ("name", "TEXT DEFAULT ''"),
                           ("color", "TEXT DEFAULT ''"), ("status", "TEXT DEFAULT 'online'"),
                           ("status_text", "TEXT DEFAULT ''"), ("bio", "TEXT DEFAULT ''"), ("avatar", "BLOB"),
-                          ("avatar_type", "TEXT DEFAULT ''"), ("avatar_v", "INTEGER DEFAULT 0")):
+                          ("avatar_type", "TEXT DEFAULT ''"), ("avatar_v", "INTEGER DEFAULT 0"),
+                          ("plan", "TEXT DEFAULT 'free'"), ("plan_until", "TEXT")):
             if col not in have_u:
                 con.execute("ALTER TABLE users ADD COLUMN %s %s" % (col, decl))
         con.execute("CREATE TABLE IF NOT EXISTS marks(uid INTEGER, place_id TEXT, status TEXT DEFAULT 'new', "
@@ -278,6 +279,8 @@ def init_db():
         con.execute("CREATE INDEX IF NOT EXISTS marks_place ON marks(place_id)")
         con.execute("CREATE TABLE IF NOT EXISTS user_settings(uid INTEGER, key TEXT, value TEXT, PRIMARY KEY(uid, key))")
         con.execute("CREATE TABLE IF NOT EXISTS user_cities(uid INTEGER, city TEXT, PRIMARY KEY(uid, city))")
+        con.execute("CREATE TABLE IF NOT EXISTS usage(uid INTEGER, day TEXT, kind TEXT, n INTEGER DEFAULT 0, "
+                    "PRIMARY KEY(uid, day, kind))")
         con.execute("UPDATE places SET area=city WHERE coalesce(area,'')=''")
         con.execute("CREATE INDEX IF NOT EXISTS places_area ON places(area)")
         if not con.execute("SELECT 1 FROM settings WHERE key='marks_moved'").fetchone():
@@ -301,6 +304,12 @@ def init_db():
                 SELECT DISTINCT m.uid, p.area FROM marks m JOIN places p ON p.id=m.place_id
                 WHERE m.uid>1 AND coalesce(p.area,'')<>''""")
             con.execute("INSERT INTO settings(key, value) VALUES('cities_moved', '1')")
+        if not con.execute("SELECT 1 FROM settings WHERE key='plans_moved'").fetchone():
+            # подписки появились позже аккаунтов: у тех, кто уже был, ничего не обрезаем — им Ultra навсегда
+            have = {r["name"] for r in con.execute("PRAGMA table_info(users)")}
+            if "plan" in have:
+                con.execute("UPDATE users SET plan='ultra', plan_until=NULL WHERE id<>1")
+            con.execute("INSERT INTO settings(key, value) VALUES('plans_moved', '1')")
         if not con.execute("SELECT 1 FROM settings WHERE key='invite'").fetchone():
             con.execute("INSERT INTO settings(key, value) VALUES('invite', ?)", (secrets.token_hex(4),))
     # WAL: окно читает список, пока потоки пишут результаты, и никто никого не ждёт.
@@ -463,12 +472,135 @@ def login_user(login, password, ip):
 SEEN = {}  # uid -> когда последний раз записали «был в сети» (пишем не чаще раза в 2 минуты)
 
 
+# ---------- подписки: Free / Pro / Ultra ----------
+# Подписку выдаёт владелец (на срок или навсегда), у каждого тарифа свои лимиты.
+# -1 = без ограничений. Владелец может поменять числа в окне «Подписки».
+PLAN_ORDER = ("free", "pro", "ultra")
+PLAN_DEFAULTS = {
+    "free": {"title": "Free", "price": "бесплатно", "scans_day": 3, "cities": 1, "checks_day": 1,
+             "overture": False, "insta": False, "export": False},
+    "pro": {"title": "Pro", "price": "по договорённости", "scans_day": 30, "cities": 5, "checks_day": 5,
+            "overture": True, "insta": False, "export": True},
+    "ultra": {"title": "Ultra", "price": "по договорённости", "scans_day": -1, "cities": 20, "checks_day": -1,
+              "overture": True, "insta": True, "export": True},
+}
+OWNER_PLAN = {"title": "Владелец", "price": "", "scans_day": -1, "cities": 20, "checks_day": -1,
+              "overture": True, "insta": True, "export": True}
+PLAN_NUM = ("scans_day", "cities", "checks_day")
+PLAN_BOOL = ("overture", "insta", "export")
+
+
+def plans_table():
+    try:
+        saved = json.loads(global_setting("plans") or "{}")
+    except ValueError:
+        saved = {}
+    return {k: dict(PLAN_DEFAULTS[k], **{f: v for f, v in (saved.get(k) or {}).items() if f in PLAN_DEFAULTS[k]})
+            for k in PLAN_ORDER}
+
+
+def save_plans(data):
+    out = {}
+    for k in PLAN_ORDER:
+        src, cur = (data or {}).get(k) or {}, {}
+        for f in PLAN_NUM:
+            if f in src:
+                v = int(src[f])
+                if v < -1 or v > 100000:
+                    raise ValueError("Лимит должен быть от -1 (без ограничений) до 100000.")
+                cur[f] = (20 if v == -1 else max(1, min(v, 20))) if f == "cities" else v
+        for f in PLAN_BOOL:
+            if f in src:
+                cur[f] = bool(src[f])
+        if "price" in src:
+            cur["price"] = str(src["price"]).strip()[:40]
+        out[k] = cur
+    with DB_LOCK, db() as con:
+        con.execute("INSERT INTO settings(key, value) VALUES('plans', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(out, ensure_ascii=False),))
+
+
+def user_plan(uid):
+    """-> (ключ тарифа, до какого числа или None, лимиты)."""
+    if not AUTH or uid == 1:
+        return "owner", None, dict(OWNER_PLAN)
+    with db() as con:
+        row = con.execute("SELECT plan, plan_until FROM users WHERE id=?", (uid,)).fetchone()
+    key = (row["plan"] if row else "") or "free"
+    until = row["plan_until"] if row else None
+    if key not in PLAN_DEFAULTS:
+        key = "free"
+    if key != "free" and until and until < datetime.datetime.now().isoformat(timespec="seconds"):
+        key, until = "free", None  # срок вышел — обратно на Free
+    return key, (until if key != "free" else None), plans_table()[key]
+
+
+def used_today(uid, kind):
+    with db() as con:
+        row = con.execute("SELECT n FROM usage WHERE uid=? AND day=? AND kind=?",
+                          (uid, datetime.date.today().isoformat(), kind)).fetchone()
+    return row["n"] if row else 0
+
+
+def need_quota(uid, kind, field, what):
+    key, _until, plan = user_plan(uid)
+    limit = plan[field]
+    if limit >= 0 and used_today(uid, kind) >= limit:
+        raise ValueError("Лимит тарифа %s: %s — %d в день. Завтра лимит обновится, или попросите владельца "
+                         "выдать тариф выше." % (plan["title"], what, limit))
+
+
+def count_use(uid, kind):
+    with DB_LOCK, db() as con:
+        con.execute("INSERT INTO usage(uid, day, kind, n) VALUES(?, ?, ?, 1) ON CONFLICT(uid, day, kind) "
+                    "DO UPDATE SET n=n+1", (uid, datetime.date.today().isoformat(), kind))
+
+
+def need_feature(uid, field, what):
+    key, _until, plan = user_plan(uid)
+    if not plan[field]:
+        raise ValueError("%s нет в тарифе %s. Попросите владельца выдать тариф выше." % (what, plan["title"]))
+
+
+def grant_plan(uid, plan, days):
+    if uid == 1:
+        raise ValueError("У владельца и так всё без ограничений.")
+    if plan not in PLAN_DEFAULTS:
+        raise ValueError("Нет такого тарифа.")
+    with DB_LOCK, db() as con:
+        row = con.execute("SELECT plan, plan_until FROM users WHERE id=?", (uid,)).fetchone()
+        if not row:
+            raise ValueError("Нет такого пользователя.")
+        now = datetime.datetime.now()
+        if plan == "free" or days <= 0:
+            until = None  # Free или «навсегда»
+        else:
+            start = now
+            if row["plan"] == plan and row["plan_until"]:
+                try:  # продление того же тарифа: дни прибавляются к оставшимся
+                    start = max(now, datetime.datetime.fromisoformat(row["plan_until"]))
+                except ValueError:
+                    pass
+            until = (start + datetime.timedelta(days=days)).isoformat(timespec="seconds")
+        con.execute("UPDATE users SET plan=?, plan_until=? WHERE id=?", (plan, until, uid))
+
+
+def plan_info(uid):
+    key, until, plan = user_plan(uid)
+    return {"plan": key, "until": until, "limits": plan,
+            "used": {"scan": used_today(uid, "scan"), "check": used_today(uid, "check")}}
+
+
 def users_list():
     with db() as con:
         rows = con.execute("""SELECT u.id, u.login, u.created, u.last_seen, coalesce(u.blocked, 0) AS blocked,
             (SELECT COUNT(*) FROM marks m WHERE m.uid=u.id AND m.status<>'new') AS worked
             FROM users u ORDER BY u.id""").fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        key, until, _plan = user_plan(r["id"])
+        out.append(dict(r, plan=key, plan_until=until))
+    return out
 
 
 # ---------- профили, как в Discord ----------
@@ -508,6 +640,7 @@ def members_list(viewer):
                     "created": r["created"], "worked": r["worked"], "me": r["id"] == viewer,
                     "owner": r["id"] == 1, "blocked": bool(r["blocked"]),
                     "my_status": (r["status"] or "online") if r["id"] == viewer else "",
+                    "plan": user_plan(r["id"])[0],
                     "avatar": ("/api/avatar?id=%d&v=%d" % (r["id"], r["avatar_v"] or 0)) if r["avatar_type"] else ""})
     rank = {"online": 0, "dnd": 1, "idle": 2, "invisible": 3, "offline": 4}
     out.sort(key=lambda u: (rank.get(u["status"], 5), u["name"].lower()))
@@ -1982,7 +2115,7 @@ def run_scan(token, cities, cat_keys, cell_km=0):
             return
         setj(token, msg="%s: добавляю заведения и контакты из Overture" % cname)
         try:
-            a, m = merge_overture(cbox, cname, ccc, cat_keys)
+            a, m = merge_overture(cbox, cname, ccc, cat_keys) if user_plan(job_uid(token))[2]["overture"] else (0, 0)
         except Exception as err:  # вторая база — бонус: её сбой не должен ломать поиск
             print("overture:", err)
             a = m = 0
@@ -2694,7 +2827,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(403, {"error": "Только для владельца."})
             else:
                 self.reply(200, {"users": users_list()})
+        elif url.path == "/api/plans":
+            self.reply(200, {"plans": plans_table(), "order": PLAN_ORDER, "mine": plan_info(uid) if AUTH else None})
         elif url.path == "/api/export.csv":
+            if AUTH and not user_plan(uid)[2]["export"]:
+                self.reply(403, {"error": "Выгрузки в CSV нет в вашем тарифе."})
+                return
             self.reply(200, export_csv(None, uid), "text/csv; charset=utf-8",
                        {"Content-Disposition": 'attachment; filename="zorko.csv"'})
         else:
@@ -2736,6 +2874,15 @@ class Handler(BaseHTTPRequestHandler):
                 save_profile(uid, data)
                 self.reply(200, {"ok": True})
                 return
+            if path in ("/api/grant", "/api/plans-save"):
+                if not (AUTH and uid == 1):
+                    raise ValueError("Подписками управляет только владелец.")
+                if path == "/api/grant":
+                    grant_plan(int(data.get("id") or 0), str(data.get("plan") or ""), int(data.get("days") or 0))
+                else:
+                    save_plans(data.get("plans"))
+                self.reply(200, {"ok": True})
+                return
             if path == "/api/user-block":
                 if not (AUTH and uid == 1):
                     raise ValueError("Только владелец может закрывать доступ.")
@@ -2743,6 +2890,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, {"ok": True})
                 return
             if path == "/api/export":
+                try:
+                    need_feature(uid, "export", "Выгрузки в CSV")
+                except ValueError as err:
+                    self.reply(403, {"error": str(err)})
+                    return
                 filt = data.get("filters")
                 ids = list_ids(uid, {k: str(v) for k, v in filt.items()}) if isinstance(filt, dict) else None
                 self.reply(200, export_csv(ids, uid), "text/csv; charset=utf-8")
@@ -2753,10 +2905,20 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Введите город.")
                 if len(cities) > MAX_CITIES:
                     raise ValueError("За один раз можно искать не больше %d городов." % MAX_CITIES)
+                _k, _u, plan = user_plan(uid)
+                if len(cities) > plan["cities"]:
+                    raise ValueError("В тарифе %s за один поиск — до %d %s." % (
+                        plan["title"], plan["cities"], "города" if plan["cities"] == 1 else "городов"))
+                need_quota(uid, "scan", "scans_day", "поиски")
                 cats = [str(c) for c in (data.get("cats") or [])]
                 start_job(uid, "scan", run_scan, cities, cats, float(data.get("cell_km") or 5))
+                count_use(uid, "scan")
             elif path == "/api/check":
+                if data.get("insta"):
+                    need_feature(uid, "insta", "Поиска Instagram")
+                need_quota(uid, "check", "checks_day", "проверки сайтов")
                 start_job(uid, "check", run_check, bool(data.get("deep")), bool(data.get("insta")))
+                count_use(uid, "check")
             elif path == "/api/ping":
                 start_job(uid, "ping", run_ping)
             elif path == "/api/stop":
@@ -2801,6 +2963,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "ON CONFLICT(uid, key) DO UPDATE SET value=excluded.value",
                                         (uid, key, str(data[key])[:4000]))
             elif path == "/api/export-file":
+                need_feature(uid, "export", "Выгрузки в CSV")
                 filt = data.get("filters")
                 extra["path"], extra["rows"] = save_csv_file(
                     list_ids(uid, {k: str(v) for k, v in filt.items()}) if isinstance(filt, dict) else None, uid)
@@ -2960,6 +3123,28 @@ a.mini{display:inline-block;border:1px solid var(--line2);border-radius:var(--r)
   transition:border-color .2s,color .2s,background-color .2s}
 a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rgba(var(--acc-rgb),.07)}
 .hdr-r{display:flex;align-items:center;gap:14px}
+.pl{display:inline-block;font:700 10px/1 var(--mono);letter-spacing:.09em;padding:4px 7px;border-radius:5px;vertical-align:middle;margin-left:6px;border:0;min-height:0;white-space:nowrap}
+.pl-free{border:1px solid var(--line2);color:var(--mute);background:transparent}
+.pl-pro{background:linear-gradient(90deg,#5865F2,#00B0F4);color:#fff}
+.pl-ultra{background:linear-gradient(90deg,#FF7A7A,#EB459E,#FAA61A);color:#fff;box-shadow:0 0 14px -2px rgba(235,69,158,.6)}
+.pl-owner{background:#fff;color:#000}
+#plan-btn{cursor:pointer;margin:0 2px;padding:6px 8px}
+#plans-dlg{width:min(860px,96vw)}
+.plans{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.plan-c{border:1px solid var(--line2);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px;background:rgba(255,255,255,.02)}
+.plan-c.cur{border-color:rgba(var(--acc-rgb),.7);box-shadow:0 0 0 3px rgba(var(--acc-rgb),.12)}
+.plan-h{display:flex;align-items:center;justify-content:space-between}.plan-h .pl{margin:0;font-size:12px;padding:6px 10px}
+.plan-price{font:600 18px var(--disp)}input.plan-price{font:600 15px var(--font);min-height:38px}
+.plan-f{display:flex;flex-direction:column;gap:6px}
+.plan-row{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13.5px;color:var(--ink2);border-top:1px solid var(--line);padding-top:6px}
+.plan-row input[type=number]{width:90px;min-height:34px;padding:4px 8px}
+.plan-row input[type=checkbox]{width:18px;height:18px;min-height:0;accent-color:var(--acc2)}
+.u-grant{grid-column:1/-1;order:9;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.u-grant select{min-height:38px;font-size:13px;padding-top:4px;padding-bottom:4px}
+.u-plan{display:inline-flex;align-items:center;gap:4px;margin-right:auto}.u-plan .pl{margin:0}
+.card-name .pl{font-size:10px}
+.mem-t b .pl{font-size:9px;padding:3px 5px}
+@media (max-width:760px){.plans{grid-template-columns:1fr}}
 /* участники и профиль */
 .dock{position:fixed;left:16px;bottom:16px;z-index:40;width:270px;display:flex;flex-direction:column;gap:8px}
 .dock-list,.dock-me{background:rgba(17,18,20,.97);border:1px solid var(--line2);border-radius:12px;box-shadow:0 18px 50px -12px rgba(0,0,0,.8)}
@@ -3318,10 +3503,24 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
       <span class="dock-who"><b id="me-name"></b><span id="me-stat"></span></span>
       <i class="chev" aria-hidden="true"></i>
     </button>
+    <button type="button" id="plan-btn" class="pl pl-free" title="Подписка">FREE</button>
     <button type="button" id="prof-btn" class="gear" title="Мой профиль" aria-label="Мой профиль"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   </div>
 </aside>
 <div id="pcard" class="pcard" hidden role="dialog" aria-label="Профиль"></div>
+
+<dialog id="plans-dlg" aria-labelledby="plans-h">
+  <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px">
+    <h3 id="plans-h" style="margin:0">Подписки</h3>
+    <button type="button" id="plans-close">Закрыть</button>
+  </div>
+  <div class="muted" id="plans-mine" style="margin-bottom:16px"></div>
+  <div class="plans" id="plans-grid"></div>
+  <div class="row" style="justify-content:space-between;align-items:center;margin-top:14px">
+    <span class="muted" id="plans-note">Подписку выдаёт владелец Zorko — напишите ему.</span>
+    <button type="button" id="plans-save" class="main" hidden>Сохранить тарифы</button>
+  </div>
+</dialog>
 
 <dialog id="prof-dlg" aria-labelledby="prof-h">
   <h3 id="prof-h" style="margin:0 0 4px">Мой профиль</h3>
@@ -3571,7 +3770,7 @@ function cardEl(u) {
   const head = el('div', { class: 'card-head' }, avatarEl(u, 76, true));
   card.append(head);
   const body = el('div', { class: 'card-b' },
-    el('div', { class: 'card-name', text: u.name || u.login }),
+    el('div', { class: 'card-name' }, el('span', { text: u.name || u.login }), planBadge(u.plan)),
     el('div', { class: 'muted', text: '@' + u.login + (u.owner ? ' · владелец' : '') }));
   body.append(el('div', { class: 'card-st' }, el('i', { class: 'dot s-' + u.status }), el('span', { text: u.status_text || ST_LABEL[u.status] || '' })));
   if (u.bio) body.append(el('div', { class: 'card-sec' }, el('div', { class: 'mono', text: 'О себе' }), el('div', { class: 'card-bio', text: u.bio })));
@@ -3586,6 +3785,7 @@ function renderDock() {
     $('#me-av').replaceChildren(avatarEl(meU, 34, true));
     $('#me-name').textContent = meU.name;
     $('#me-stat').textContent = meU.status_text || ST_LABEL[meU.status];
+    const pb = $('#plan-btn'); pb.className = 'pl pl-' + (meU.plan || 'free'); pb.textContent = (PL_TITLE[meU.plan] || 'Free').toUpperCase();
   }
   const vis = members.filter((u) => !u.blocked || (me && me.owner));
   $('#dock-n').textContent = vis.length;
@@ -3597,7 +3797,7 @@ function renderDock() {
     list.append(el('button', { type: 'button', role: 'listitem', class: 'mem' + (u.status === 'offline' ? ' off' : '') + (u.blocked ? ' blk' : ''),
       onclick: (e) => { e.stopPropagation(); showCard(u); } },
       avatarEl(u, 32, true),
-      el('span', { class: 'mem-t' }, el('b', { text: u.name }), el('span', { text: u.blocked ? 'доступ закрыт' : (u.status_text || ST_LABEL[u.status]) }))));
+      el('span', { class: 'mem-t' }, el('b', null, el('span', { text: u.name }), u.plan && u.plan !== 'free' ? planBadge(u.plan) : null), el('span', { text: u.blocked ? 'доступ закрыт' : (u.status_text || ST_LABEL[u.status]) }))));
   }
 }
 async function loadMembers() {
@@ -3670,6 +3870,54 @@ $('#pe-save').addEventListener('click', async () => {
   try { await api('/api/profile', body); $('#prof-dlg').close(); toast('Профиль сохранён'); await loadMembers(); }
   catch (err) { $('#pe-msg').textContent = err.message; }
 });
+
+// ---------- подписки ----------
+const PL_FEAT = [['scans_day', 'Поисков в день'], ['cities', 'Городов за поиск'], ['checks_day', 'Проверок сайтов в день'],
+  ['overture', 'Большая база Overture'], ['export', 'Выгрузка в CSV'], ['insta', 'Поиск Instagram']];
+const PL_TITLE = { free: 'Free', pro: 'Pro', ultra: 'Ultra', owner: 'Владелец' };
+function planBadge(key) { return el('span', { class: 'pl pl-' + (key || 'free'), text: (PL_TITLE[key] || 'Free').toUpperCase() }); }
+let plansData = null;
+const limText = (v) => v === true ? 'да' : v === false ? '—' : v < 0 ? 'без лимита' : String(v);
+async function openPlans() {
+  plansData = await api('/api/plans');
+  const mine = plansData.mine, grid = $('#plans-grid'), editable = !!(me && me.owner);
+  if (mine) {
+    const L = mine.limits, left = (used, lim) => lim < 0 ? 'без лимита' : Math.max(0, lim - used) + ' из ' + lim;
+    $('#plans-mine').textContent = (mine.plan === 'owner' ? 'Вы владелец — всё без ограничений.' :
+      'Ваш тариф: ' + PL_TITLE[mine.plan] + (mine.until ? ' до ' + new Date(mine.until).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' }) : mine.plan === 'free' ? '' : ' навсегда') +
+      '. Сегодня осталось поисков: ' + left(mine.used.scan, L.scans_day) + ', проверок сайтов: ' + left(mine.used.check, L.checks_day) + '.');
+  }
+  grid.replaceChildren();
+  for (const key of plansData.order) {
+    const P = plansData.plans[key], card = el('div', { class: 'plan-c' + (mine && mine.plan === key ? ' cur' : ''), 'data-k': key });
+    card.append(el('div', { class: 'plan-h' }, planBadge(key), mine && mine.plan === key ? el('span', { class: 'muted', text: 'ваш' }) : null));
+    card.append(editable ? el('input', { class: 'plan-price', 'data-f': 'price', value: P.price, 'aria-label': 'Цена ' + P.title }) : el('div', { class: 'plan-price', text: P.price }));
+    const ul = el('div', { class: 'plan-f' });
+    for (const [f, t] of PL_FEAT) {
+      let val;
+      if (!editable) val = el('b', { text: limText(P[f]) });
+      else if (typeof P[f] === 'boolean') val = el('input', { type: 'checkbox', 'data-f': f, 'aria-label': t, ...(P[f] ? { checked: '' } : {}) });
+      else val = el('input', { type: 'number', min: '-1', max: f === 'cities' ? '20' : '100000', 'data-f': f, value: P[f], 'aria-label': t, title: '-1 — без лимита' });
+      ul.append(el('div', { class: 'plan-row' }, el('span', { text: t }), val));
+    }
+    card.append(ul);
+    grid.append(card);
+  }
+  $('#plans-save').hidden = !editable;
+  $('#plans-note').textContent = editable ? '-1 — без лимита. Выдавать подписки — в блоке «Пользователи».' : 'Подписку выдаёт владелец Zorko — напишите ему.';
+  $('#plans-dlg').showModal();
+}
+$('#plan-btn').addEventListener('click', () => openPlans().catch(showError));
+$('#plans-close').addEventListener('click', () => $('#plans-dlg').close());
+$('#plans-save').addEventListener('click', () => act(async () => {
+  const out = {};
+  for (const card of $('#plans-grid').children) {
+    const o = out[card.dataset.k] = {};
+    for (const inp of card.querySelectorAll('[data-f]')) o[inp.dataset.f] = inp.type === 'checkbox' ? inp.checked : inp.type === 'number' ? Number(inp.value) : inp.value;
+  }
+  await api('/api/plans-save', { plans: out }); toast('Тарифы сохранены'); $('#plans-dlg').close();
+}));
+
 function initDock() {
   $('#dock').hidden = false;
   let open = false;
@@ -3701,6 +3949,7 @@ async function loadUsers() {
         u.id === 1 ? el('span', { class: 'tag', text: 'владелец' }) : null,
         u.blocked ? el('span', { class: 'tag bad', text: 'доступ закрыт' }) : null),
       el('div', { class: 'muted u-meta', text: 'с ' + new Date(u.created).toLocaleDateString('ru-RU') + ' · ' + whenText(u.last_seen) + ' · в работе: ' + u.worked }),
+      u.id === 1 ? el('span') : grantBox(u),
       u.id === 1 ? el('span') : el('button', { type: 'button', class: u.blocked ? '' : 'warn', text: u.blocked ? 'Открыть доступ' : 'Закрыть доступ',
         onclick: () => act(async () => {
           await api('/api/user-block', { id: u.id, block: !u.blocked });
@@ -3708,6 +3957,20 @@ async function loadUsers() {
           await loadUsers();
         }) })));
   }
+}
+function grantBox(u) {
+  const plan = el('select', { 'aria-label': 'Тариф для ' + u.login },
+    ...['free', 'pro', 'ultra'].map((k) => { const o = el('option', { value: k, text: PL_TITLE[k] }); if (k === u.plan) o.selected = true; return o; }));
+  const days = el('select', { 'aria-label': 'Срок' },
+    ...[[7, '7 дней'], [30, '30 дней'], [90, '90 дней'], [365, 'год'], [0, 'навсегда']].map(([v, t]) => { const o = el('option', { value: v, text: t }); if (v === 30) o.selected = true; return o; }));
+  const now = el('span', { class: 'u-plan' }, planBadge(u.plan),
+    el('span', { class: 'muted', text: u.plan_until ? ' до ' + new Date(u.plan_until).toLocaleDateString('ru-RU') : (u.plan === 'free' ? '' : ' навсегда') }));
+  return el('div', { class: 'u-grant' }, now, plan, days, el('button', { type: 'button', text: 'Выдать',
+    onclick: () => act(async () => {
+      await api('/api/grant', { id: u.id, plan: plan.value, days: Number(days.value) });
+      toast(PL_TITLE[plan.value] + ' для ' + u.login + (plan.value === 'free' ? '' : Number(days.value) ? ' на ' + days.selectedOptions[0].text : ' навсегда'));
+      await loadUsers(); loadMembers();
+    }) }));
 }
 function initUsers() {
   $('#users-sec').hidden = false;
