@@ -4024,8 +4024,9 @@ function linksFor(p) {
     for (const key in NET) if (host.toLowerCase().includes(key)) add(NET[key][0], safeLink(p.site));
   }
   if (p.instagram) add('Instagram', 'https://instagram.com/' + p.instagram);
-  // аккаунт неизвестен — открываем поиск прямо в Instagram (в приложении на телефоне), а не Google
-  else add('Instagram', 'https://www.instagram.com/explore/search/keyword/?q=' + encodeURIComponent(p.name));
+  // аккаунт неизвестен — сразу открываем первый найденный профиль заведения в Instagram
+  // (DuckDuckGo «!ducky» перекидывает на первый результат без страницы поиска; на телефоне откроется приложение)
+  else add('Instagram', 'https://duckduckgo.com/?q=' + encodeURIComponent('!ducky site:instagram.com ' + p.name + ' ' + (p.city || '') + ' -inurl:p -inurl:reel -inurl:explore'));
   // мессенджеры — только на мобильный: на городской номер их не бывает
   const m = p.mobile || '';
   if (m) { add('Telegram', 'https://t.me/+' + m); add('Viber', 'viber://chat?number=%2B' + m); add('WhatsApp', 'https://wa.me/' + m); }
