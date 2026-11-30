@@ -2379,7 +2379,18 @@ a.mini:hover{border-color:rgba(var(--acc-rgb),.6);color:var(--ink);background:rg
 .look{display:flex;align-items:center;gap:6px}
 [hidden]{display:none!important}
 .look select{min-height:36px;padding:6px 30px 6px 11px;font-size:13px}
+#snd-wrap{position:relative}
 #snd{min-height:36px;width:40px;padding:0;display:grid;place-items:center}
+.mix{position:absolute;right:0;top:calc(100% + 8px);width:230px;padding:14px;border-radius:12px;background:rgba(12,12,16,.96);
+  border:1px solid var(--line2);box-shadow:0 20px 60px -10px rgba(0,0,0,.8);backdrop-filter:blur(14px);display:flex;flex-direction:column;gap:12px;z-index:10}
+.mix-h{display:flex;justify-content:space-between}
+.mix #mute{min-height:38px;font-size:13px}
+#vol{-webkit-appearance:none;appearance:none;width:100%;height:28px;padding:0;border:0;background:none;min-height:0;cursor:pointer}
+#vol::-webkit-slider-runnable-track{height:4px;border-radius:4px;background:linear-gradient(90deg,var(--acc) var(--v,30%),var(--line2) var(--v,30%))}
+#vol::-moz-range-track{height:4px;border-radius:4px;background:var(--line2)}
+#vol::-moz-range-progress{height:4px;border-radius:4px;background:var(--acc)}
+#vol::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;margin-top:-9px;border-radius:50%;background:var(--ink);border:0;box-shadow:0 0 0 4px rgba(var(--acc-rgb),.25)}
+#vol::-moz-range-thumb{width:22px;height:22px;border-radius:50%;background:var(--ink);border:0}
 #snd .x{display:none}#snd.off .x{display:inline}#snd.off .w{display:none}#snd.off{color:var(--mute)}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 html[data-theme=storm]{--acc:#A8CCFF;--acc2:#5B95FF;--acc-rgb:150,195,255;--acc-ink:#06101f}
@@ -2463,7 +2474,12 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   <div class="hdr-r"><div id="stats">Заведений в базе: 0</div>
     <div class="look"><label class="vh" for="theme">Оформление</label>
       <select id="theme"><option value="grid">Сетка</option><option value="storm">Гроза</option><option value="sakura">Сакура</option></select>
-      <button type="button" id="snd" hidden aria-pressed="true" title="Выключить звук дождя"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path class="w" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/><path class="x" d="m16 9 6 6m0-6-6 6"/></svg></button></div>
+      <div id="snd-wrap" hidden><button type="button" id="snd" aria-expanded="false" aria-controls="mix" title="Громкость дождя"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path class="w" d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/><path class="x" d="m16 9 6 6m0-6-6 6"/></svg></button>
+        <div id="mix" class="mix" hidden role="group" aria-label="Звук дождя">
+          <div class="mix-h"><span class="mono">Дождь</span><span class="mono" id="vol-n">30%</span></div>
+          <input type="range" id="vol" min="0" max="100" step="1" value="30" aria-label="Громкость дождя">
+          <button type="button" id="mute">Выключить</button>
+        </div></div></div>
     <div id="me" hidden><span class="mono" id="me-login"></span><button type="button" id="logout-btn">Выйти</button></div></div>
 </header>
 
@@ -3144,14 +3160,22 @@ tick();
   }
 
   // Звук дождя: шум, собранный прямо в браузере (без файлов). Тихий, выключается кнопкой.
-  let AC = null, rainGain = null, brownBuf = null, soundOn = true;
-  try { soundOn = localStorage.getItem('zorko-sound') !== 'off'; } catch (e) {}
+  let AC = null, rainGain = null, brownBuf = null, vol = .3;
+  try {
+    const v = localStorage.getItem('zorko-vol');
+    vol = v !== null ? clamp(+v || 0, 0, 1) : (localStorage.getItem('zorko-sound') === 'off' ? 0 : .3);
+  } catch (e) {}
+  const loud = () => vol * vol;  // ухо слышит громкость не линейно: так ползунок ощущается ровнее
   function noiseBuf(kind) {
-    const len = AC.sampleRate * 3, b = AC.createBuffer(1, len, AC.sampleRate), d = b.getChannelData(0);
-    let last = 0;
+    const len = AC.sampleRate * 4, b = AC.createBuffer(1, len, AC.sampleRate), d = b.getChannelData(0);
+    let last = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
     for (let i = 0; i < len; i++) {
       const w = Math.random() * 2 - 1;
-      if (kind === 'brown') { last = (last + .02 * w) / 1.02; d[i] = last * 3.5; } else d[i] = w;
+      if (kind === 'brown') { last = (last + .02 * w) / 1.02; d[i] = last * 3.5; continue; }
+      // розовый шум: мягче белого, без резкого шипения
+      b0 = .99886 * b0 + w * .0555179; b1 = .99332 * b1 + w * .0750759; b2 = .969 * b2 + w * .153852;
+      b3 = .8665 * b3 + w * .3104856; b4 = .55 * b4 + w * .5329522; b5 = -.7616 * b5 - w * .016898;
+      d[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * .5362) * .11; b6 = w * .115926;
     }
     return b;
   }
@@ -3160,33 +3184,35 @@ tick();
     const C = window.AudioContext || window.webkitAudioContext; if (!C) return;
     AC = new C(); rainGain = AC.createGain(); rainGain.gain.value = 0; rainGain.connect(AC.destination);
     brownBuf = noiseBuf('brown');
-    const hiss = AC.createBufferSource(); hiss.buffer = noiseBuf('white'); hiss.loop = true;
-    const hp = AC.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 450;
-    const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 5000;
-    const g1 = AC.createGain(); g1.gain.value = .45;
+    // мягкий шелест дождя: розовый шум без верхов, как дождь за окном
+    const hiss = AC.createBufferSource(); hiss.buffer = noiseBuf('pink'); hiss.loop = true;
+    const hp = AC.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 220;
+    const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 1900; lp.Q.value = .4;
+    const g1 = AC.createGain(); g1.gain.value = .7;
     hiss.connect(hp); hp.connect(lp); lp.connect(g1); g1.connect(rainGain);
+    // и низкий ровный гул ливня
     const body = AC.createBufferSource(); body.buffer = brownBuf; body.loop = true;
-    const lp2 = AC.createBiquadFilter(); lp2.type = 'lowpass'; lp2.frequency.value = 900;
-    const g2 = AC.createGain(); g2.gain.value = .55;
+    const lp2 = AC.createBiquadFilter(); lp2.type = 'lowpass'; lp2.frequency.value = 520;
+    const g2 = AC.createGain(); g2.gain.value = .5;
     body.connect(lp2); lp2.connect(g2); g2.connect(rainGain);
     hiss.start(); body.start();
   }
   function audioSync() {
-    const want = THEME === 'storm' && soundOn && !document.hidden;
+    const want = THEME === 'storm' && vol > 0 && !document.hidden;
     if (want) audioInit();
     if (!AC) return;
     if (want && AC.state === 'suspended') AC.resume().catch(() => {});
-    rainGain.gain.setTargetAtTime(want ? .07 : 0, AC.currentTime, .7);
+    rainGain.gain.setTargetAtTime(want ? .09 * loud() : 0, AC.currentTime, .5);
   }
   function thunder() {
-    if (!AC || THEME !== 'storm' || !soundOn || AC.state !== 'running') return;
+    if (!AC || THEME !== 'storm' || !vol || AC.state !== 'running') return;
     const at = AC.currentTime + rnd(.5, 1.8);
     const src = AC.createBufferSource(); src.buffer = brownBuf;
-    const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 170;
+    const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 120;
     const g = AC.createGain(); g.gain.setValueAtTime(0, at);
-    g.gain.linearRampToValueAtTime(.22, at + .25); g.gain.exponentialRampToValueAtTime(.001, at + 3.2);
+    g.gain.linearRampToValueAtTime(.1 * loud() + .0001, at + .6); g.gain.exponentialRampToValueAtTime(.0001, at + 4);
     src.connect(lp); lp.connect(g); g.connect(AC.destination);
-    src.start(at, rnd(0, 1.5)); src.stop(at + 3.3);
+    src.start(at, rnd(0, 2)); src.stop(at + 4.1);
   }
   addEventListener('pointerdown', audioSync, { passive: true });  // браузер разрешает звук только после касания
   addEventListener('keydown', audioSync);
@@ -3261,22 +3287,39 @@ tick();
     try { localStorage.setItem('zorko-theme', THEME); } catch (e) {}
     const sel = document.getElementById('theme'), snd = document.getElementById('snd');
     if (sel) sel.value = THEME;
-    if (snd) snd.hidden = THEME !== 'storm';
+    const sw = document.getElementById('snd-wrap');
+    if (sw) sw.hidden = THEME !== 'storm';
+    if (THEME !== 'storm') openMix(false);
     lastT = 0; nextBolt = 0; flash = 0; bolt = null;
     if (W) themeResize();
     audioSync();
     if (RM) requestAnimationFrame(frame);
   }
-  function setSound(on) {
-    soundOn = on;
-    try { localStorage.setItem('zorko-sound', on ? 'on' : 'off'); } catch (e) {}
-    const b = document.getElementById('snd');
-    if (b) { b.setAttribute('aria-pressed', String(on)); b.title = on ? 'Выключить звук дождя' : 'Включить звук дождя'; b.classList.toggle('off', !on); }
+  // Микшер: кнопка с динамиком открывает ползунок громкости, 0 — тишина.
+  let lastVol = vol || .3;
+  function setVol(v) {
+    vol = clamp(v, 0, 1);
+    if (vol > 0) lastVol = vol;
+    try { localStorage.setItem('zorko-vol', String(vol)); } catch (e) {}
+    const b = document.getElementById('snd'), r = document.getElementById('vol'), n = document.getElementById('vol-n');
+    b.classList.toggle('off', vol === 0);
+    r.value = Math.round(vol * 100); r.style.setProperty('--v', Math.round(vol * 100) + '%');
+    n.textContent = vol === 0 ? 'выкл' : Math.round(vol * 100) + '%';
+    document.getElementById('mute').textContent = vol === 0 ? 'Включить' : 'Выключить';
     audioSync();
   }
+  function openMix(on) {
+    const m = document.getElementById('mix'), b = document.getElementById('snd');
+    if (!m) return;
+    m.hidden = !on; b.setAttribute('aria-expanded', String(on));
+  }
   document.getElementById('theme').addEventListener('change', (e) => setTheme(e.target.value));
-  document.getElementById('snd').addEventListener('click', () => setSound(!soundOn));
-  setSound(soundOn);
+  document.getElementById('snd').addEventListener('click', (e) => { e.stopPropagation(); openMix(document.getElementById('mix').hidden); audioSync(); });
+  document.getElementById('vol').addEventListener('input', (e) => setVol(e.target.value / 100));
+  document.getElementById('mute').addEventListener('click', () => setVol(vol === 0 ? lastVol : 0));
+  document.addEventListener('click', (e) => { if (!e.target.closest('#snd-wrap')) openMix(false); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') openMix(false); });
+  setVol(vol);
   setTheme(THEME);
 
   try { size(); addEventListener('resize', size); requestAnimationFrame(frame); if (RM) frame(performance.now() + 99); } catch (e) {}
