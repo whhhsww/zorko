@@ -3845,6 +3845,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   <textarea id="draft-text" aria-label="Текст черновика"></textarea>
   <div class="row" style="margin-top:12px;justify-content:flex-end">
     <span class="muted" id="copy-msg" style="margin-right:auto"></span>
+    <button type="button" id="sent-btn" title="Перенести заведение в «Базу» со статусом «Написал»">Отправил ✓</button>
     <button type="button" id="copy-btn" class="main">Скопировать</button>
     <button type="button" id="close-btn">Закрыть</button>
   </div>
@@ -4101,6 +4102,7 @@ function render() {
         p.status !== 'new' && p.marked_at ? el('div', { class: 'muted', style: 'font-size:12px', text: 'в базе с ' + new Date(p.marked_at).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }) }) : null),
       contacts, siteCell(p), el('td', { 'data-l': 'Статус' }, sel), el('td', { 'data-l': 'Заметка' }, note),
       el('td', null, el('div', { style: 'display:flex;flex-direction:column;gap:6px;min-width:146px' },
+        el('button', { type: 'button', class: 'main', title: 'Текст под это заведение + куда отправить', text: 'Написать', onclick: () => openDraft(p) }),
         el('a', { class: 'mini', href: 'https://www.google.com/search?q=' + q, target: '_blank', rel: 'noopener noreferrer', text: 'Найти в Google' }),
         el('a', { class: 'mini', href: p.map || ('https://www.openstreetmap.org/' + encodeURI(p.id)), target: '_blank', rel: 'noopener noreferrer', text: 'На карте' }),
         el('button', { type: 'button', text: 'У них есть сайт', onclick: () => askSite(p) }),
@@ -4133,7 +4135,20 @@ async function openDraft(p) {
     $('#draft-contact').textContent = j.contact ? ('Куда писать: ' + j.contact) : 'Контактов в карте нет: ищите через «Найти в Google»';
     const box = $('#draft-links');
     box.replaceChildren();
-    for (const l of linksFor(p)) box.append(el('a', { class: 'mini', style: 'padding:9px 14px', href: l.url, target: '_blank', rel: 'noopener noreferrer', text: l.title }));
+    for (const l of linksFor(p)) {
+      const a = el('a', { class: 'mini', style: 'padding:9px 14px', href: l.url, target: '_blank', rel: 'noopener noreferrer', text: l.title,
+        title: 'Скопирует текст и откроет ' + l.title });
+      a.addEventListener('click', () => {
+        const text = $('#draft-text').value;
+        // WhatsApp умеет подставить текст сам, остальным — вставить из буфера
+        if (l.title === 'WhatsApp' && /^https:\/\/wa\.me\/\d+$/.test(l.url)) a.href = l.url + '?text=' + encodeURIComponent(text);
+        if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
+        $('#copy-msg').textContent = 'Текст скопирован — вставьте его в чат и отправьте';
+        $('#sent-btn').hidden = false;
+      });
+      box.append(a);
+    }
+    $('#sent-btn').hidden = p.status === 'written' || p.status === 'replied';
     if (!box.childNodes.length) box.append(el('a', { class: 'mini', style: 'padding:9px 14px', href: 'https://www.google.com/search?q=' + encodeURIComponent(p.name + ' ' + (p.city || '')), target: '_blank', rel: 'noopener noreferrer', text: 'Найти в Google' }));
     $('#draft-dlg').showModal();
   } catch (e) { showError(e); }
@@ -4553,6 +4568,12 @@ $('#my-name').addEventListener('change', (e) => act(async () => { await api('/ap
 $('#offer').addEventListener('change', (e) => act(async () => { await api('/api/settings', { offer: e.target.value }); toast('Сохранено'); }));
 $('#lang').addEventListener('change', (e) => act(async () => { await api('/api/settings', { lang: e.target.value }); toast('Язык сообщений сохранён'); }));
 $('#close-btn').addEventListener('click', () => $('#draft-dlg').close());
+$('#sent-btn').addEventListener('click', () => {
+  if (!draftPlace) return;
+  moveTo(draftPlace, 'written');
+  toast('«' + draftPlace.name + '» — отмечено «Написал»');
+  $('#draft-dlg').close();
+});
 $('#copy-btn').addEventListener('click', async () => {
   const t = $('#draft-text');
   try { await navigator.clipboard.writeText(t.value); $('#copy-msg').textContent = 'Скопировано'; toast('Скопировано'); }
