@@ -39,7 +39,8 @@ rows = c.execute("""
          brand.names."primary" AS brand,
          addresses[1].freeform AS addr, addresses[1].locality AS locality, addresses[1].region AS region,
          addresses[1].country AS country, bbox.xmin AS lon, bbox.ymin AS lat, operating_status AS status,
-         list_max([x.update_time FOR x IN sources]) AS upd
+         list_max([x.update_time FOR x IN sources]) AS upd,
+         array_to_string(list_sort(list_distinct(list_filter([x.dataset FOR x IN sources], lambda d: d <> 'Overture'))), '|') AS ds
   FROM read_parquet(?, hive_partitioning=1)
   WHERE bbox.xmin BETWEEN 22.1 AND 40.25 AND bbox.ymin BETWEEN 44.35 AND 52.4
     AND names."primary" IS NOT NULL
@@ -51,8 +52,8 @@ if os.path.exists(TMP):
 s = sqlite3.connect(TMP)
 s.execute("""CREATE TABLE ov(id TEXT PRIMARY KEY, name TEXT, cat TEXT, tax TEXT, hier TEXT, confidence REAL,
   websites TEXT, socials TEXT, emails TEXT, phones TEXT, brand TEXT, addr TEXT, locality TEXT, region TEXT,
-  country TEXT, lon REAL, lat REAL, status TEXT, upd TEXT)""")
-s.executemany("INSERT OR IGNORE INTO ov VALUES(%s)" % ",".join("?" * 19), rows)
+  country TEXT, lon REAL, lat REAL, status TEXT, upd TEXT, ds TEXT)""")
+s.executemany("INSERT OR IGNORE INTO ov VALUES(%s)" % ",".join("?" * 20), rows)
 s.execute("CREATE INDEX ov_lat ON ov(lat, lon)")
 s.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
 s.execute("INSERT INTO meta VALUES('release', ?), ('loaded_at', ?)", (REL, time.strftime("%Y-%m-%d %H:%M")))

@@ -256,7 +256,8 @@ COLUMNS = [
     ("hidden_why", "TEXT DEFAULT ''"),
     ("ov_id", "TEXT DEFAULT ''"),  # совпавшая запись из Overture Maps
     ("area", "TEXT DEFAULT ''"),   # город, в поиске которого нашлось заведение (по нему — «мои города»)
-    ("ov_conf", "REAL DEFAULT 0"),  # уверенность Overture, что место существует: от 0.5 — «подтверждено»
+    ("ov_conf", "REAL DEFAULT 0"),
+    ("ov_src", "TEXT DEFAULT ''"),  # источники Overture через | : meta (страница Facebook), Microsoft, Foursquare...  # уверенность Overture, что место существует: от 0.5 — «подтверждено»
     ("social_check", "TEXT DEFAULT ''"),  # {"telegram": "ok"/"dead"/"?"} — живы ли ссылки на соцсети
     ("social_at", "TEXT"),
     ("osm_check", "INTEGER DEFAULT 0"),  # год последней проверки на месте по карте (check_date, survey:date)
@@ -363,7 +364,7 @@ OWN_COLS = ("status", "note", "hidden", "hidden_why")
 # Поля, которые нужны окну для списка: координаты, часы и служебное не гоняем — список в разы легче.
 LIST_FIELDS = ("id", "name", "kind", "address", "city", "phone", "email", "socials", "site", "site_state", "issues",
                "status", "note", "hidden", "hidden_why", "instagram", "chain", "score", "found_how", "found_at",
-               "checked_at", "searched_at", "map", "marked_at", "ov_conf", "social_check", "mobile", "phone_kind", "alive", "osm_check")
+               "checked_at", "searched_at", "map", "marked_at", "ov_conf", "social_check", "mobile", "phone_kind", "alive", "osm_check", "ov_src")
 
 
 def map_link(row):
@@ -1104,6 +1105,11 @@ def alive_score(r):
     if r["hidden_why"] in ("закрылось", "закрыто (отметка)"):
         return 0.0
     a = float(r["ov_conf"] or 0)
+    src = [x for x in (r["ov_src"] or "").split("|") if x]
+    if src and all(x == "meta" for x in src):
+        # заведение известно только по странице Facebook: страницы живут годами после закрытия,
+        # поэтому без другого подтверждения в «самые надёжные» (от 0.7) не попадает
+        a = min(a, .6)
     year = int(r["osm_check"] or 0)
     if year >= 2024:
         a = max(a, .85)
@@ -1124,7 +1130,7 @@ def rescore(con=None):
     """Пересчитывает телефоны, «живость» и приоритет у всех заведений (быстро, ~1 с на 70 тыс.)."""
     def work(c):
         rows = c.execute("SELECT id, phone, email, socials, instagram, site_state, issues, address, chain, "
-                         "ov_conf, osm_check, social_check, hidden_why FROM places").fetchall()
+                         "ov_conf, ov_src, osm_check, social_check, hidden_why FROM places").fetchall()
         upd = []
         for r in rows:
             kind, mobile = phone_info(r["phone"])
@@ -2149,6 +2155,7 @@ def merge_overture(box, city, cc, cat_keys):
             p = ov_place(r, city, cc)
             p["cat"] = niche or "other"
             p["ov_conf"] = float(r["confidence"] or 0)
+            p["ov_src"] = r["ds"] if "ds" in r.keys() else ""
             if not p["name"]:
                 continue
             match = by_ov.get(r["id"])
@@ -2166,6 +2173,8 @@ def merge_overture(box, city, cc, cat_keys):
                 if ov_enrich(con, match, p):
                     enriched += 1
                 con.execute("UPDATE places SET ov_conf=max(coalesce(ov_conf,0), ?) WHERE id=?", (p["ov_conf"], match["id"]))
+                if p["ov_src"]:
+                    con.execute("UPDATE places SET ov_src=? WHERE id=?", (p["ov_src"], match["id"]))
                 con.execute("UPDATE places SET area=? WHERE id=? AND coalesce(area,'')=''", (city, match["id"]))
                 con.execute("INSERT OR IGNORE INTO place_areas(place_id, area) VALUES(?, ?)", (match["id"], city))
                 if str(match["id"]).startswith("ov/"):
@@ -2181,7 +2190,8 @@ def merge_overture(box, city, cc, cat_keys):
                 VALUES(:id,:name,:kind,:lat,:lon,:address,:city,:cc,:phone,:email,:website,:socials,:hours,
                 :chain,:site_state,:wikidata,:instagram,:issues,:score,'new','',:found_at,0,'',:ov_id)""",
                         dict(p, found_at=now))
-            con.execute("UPDATE places SET area=?, cat=?, ov_conf=? WHERE id=?", (city, p["cat"], p["ov_conf"], p["id"]))
+            con.execute("UPDATE places SET area=?, cat=?, ov_conf=?, ov_src=? WHERE id=?",
+                        (city, p["cat"], p["ov_conf"], p["ov_src"], p["id"]))
             con.execute("INSERT OR IGNORE INTO place_areas(place_id, area) VALUES(?, ?)", (p["id"], city))
             added += 1
             o = dict(p, found_site="", tk=tkey(p["name"]))
@@ -4078,7 +4088,9 @@ function linksFor(p) {
   if (p.instagram) add('Instagram', 'https://instagram.com/' + p.instagram);
   // аккаунт неизвестен — сразу открываем первый найденный профиль заведения в Instagram
   // (DuckDuckGo «!ducky» перекидывает на первый результат без страницы поиска; на телефоне откроется приложение)
-  else add('Instagram', 'https://duckduckgo.com/?q=' + encodeURIComponent('!ducky site:instagram.com ' + p.name + ' ' + (p.city || '') + ' -inurl:p -inurl:reel -inurl:explore'));
+  // аккаунт неизвестен — открываем список найденных профилей (только профили, без постов и видео):
+  // прыжок на первый результат иногда приводил к чужим аккаунтам
+  else if (!seen.has('Instagram')) add('Instagram (найти)', 'https://duckduckgo.com/?q=' + encodeURIComponent('site:instagram.com "' + p.name + '" ' + (p.city || '') + ' -inurl:p -inurl:reel -inurl:reels -inurl:explore -inurl:stories -inurl:tv'));
   // мессенджеры — только на мобильный: на городской номер их не бывает
   const m = p.mobile || '';
   if (m) { add('Telegram', 'https://t.me/+' + m); add('Viber', 'viber://chat?number=%2B' + m); add('WhatsApp', 'https://wa.me/' + m); }
