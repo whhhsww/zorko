@@ -257,7 +257,10 @@ COLUMNS = [
     ("ov_id", "TEXT DEFAULT ''"),  # совпавшая запись из Overture Maps
     ("area", "TEXT DEFAULT ''"),   # город, в поиске которого нашлось заведение (по нему — «мои города»)
     ("ov_conf", "REAL DEFAULT 0"),
-    ("ov_src", "TEXT DEFAULT ''"),  # источники Overture через | : meta (страница Facebook), Microsoft, Foursquare...  # уверенность Overture, что место существует: от 0.5 — «подтверждено»
+    ("ov_src", "TEXT DEFAULT ''"),
+    ("g_status", "TEXT DEFAULT ''"),  # что говорит Google: OPERATIONAL / CLOSED_TEMPORARILY / CLOSED_PERMANENTLY / NOT_FOUND
+    ("g_at", "TEXT"),                 # когда проверяли в Google
+    ("g_name", "TEXT DEFAULT ''"),    # как заведение называется в Google  # источники Overture через | : meta (страница Facebook), Microsoft, Foursquare...  # уверенность Overture, что место существует: от 0.5 — «подтверждено»
     ("social_check", "TEXT DEFAULT ''"),  # {"telegram": "ok"/"dead"/"?"} — живы ли ссылки на соцсети
     ("social_at", "TEXT"),
     ("osm_check", "INTEGER DEFAULT 0"),  # год последней проверки на месте по карте (check_date, survey:date)
@@ -364,7 +367,7 @@ OWN_COLS = ("status", "note", "hidden", "hidden_why")
 # Поля, которые нужны окну для списка: координаты, часы и служебное не гоняем — список в разы легче.
 LIST_FIELDS = ("id", "name", "kind", "address", "city", "phone", "email", "socials", "site", "site_state", "issues",
                "status", "note", "hidden", "hidden_why", "instagram", "chain", "score", "found_how", "found_at",
-               "checked_at", "searched_at", "map", "marked_at", "ov_conf", "social_check", "mobile", "phone_kind", "alive", "osm_check", "ov_src")
+               "checked_at", "searched_at", "map", "marked_at", "ov_conf", "social_check", "mobile", "phone_kind", "alive", "osm_check", "ov_src", "g_status", "g_at")
 
 
 def map_link(row):
@@ -521,16 +524,16 @@ SEEN = {}  # uid -> когда последний раз записали «бы
 PLAN_ORDER = ("free", "pro", "ultra")
 PLAN_DEFAULTS = {
     "free": {"title": "Free", "price": "бесплатно", "scans_day": 3, "cities": 1, "checks_day": 1,
-             "overture": False, "insta": False, "export": False},
+             "overture": False, "insta": False, "export": False, "google": False},
     "pro": {"title": "Pro", "price": "по договорённости", "scans_day": 30, "cities": 5, "checks_day": 5,
-            "overture": True, "insta": False, "export": True},
+            "overture": True, "insta": False, "export": True, "google": False},
     "ultra": {"title": "Ultra", "price": "по договорённости", "scans_day": -1, "cities": 20, "checks_day": -1,
-              "overture": True, "insta": True, "export": True},
+              "overture": True, "insta": True, "export": True, "google": True},
 }
 OWNER_PLAN = {"title": "Владелец", "price": "", "scans_day": -1, "cities": 20, "checks_day": -1,
-              "overture": True, "insta": True, "export": True}
+              "overture": True, "insta": True, "export": True, "google": True}
 PLAN_NUM = ("scans_day", "cities", "checks_day")
-PLAN_BOOL = ("overture", "insta", "export")
+PLAN_BOOL = ("overture", "insta", "export", "google")
 
 
 def plans_table():
@@ -1104,6 +1107,11 @@ def alive_score(r):
     недавняя проверка на месте по карте, живые Telegram/сайт, отметка «закрыто»."""
     if r["hidden_why"] in ("закрылось", "закрыто (отметка)"):
         return 0.0
+    g = r["g_status"] or ""
+    if g == "CLOSED_PERMANENTLY":
+        return 0.0
+    if g == "OPERATIONAL":
+        return 0.95  # Google видит заведение работающим — самое надёжное, что у нас есть
     a = float(r["ov_conf"] or 0)
     src = [x for x in (r["ov_src"] or "").split("|") if x]
     if src and all(x == "meta" for x in src):
@@ -1123,6 +1131,10 @@ def alive_score(r):
         a = max(a, .75) if a >= .3 else max(a, .6)
     if sc and all(v == "dead" for v in sc.values() if v != "?") and any(v == "dead" for v in sc.values()):
         a *= .5  # все проверенные соцсети удалены
+    if g == "CLOSED_TEMPORARILY":
+        a = min(a, .3)
+    elif g == "NOT_FOUND":
+        a = min(a, .45)  # на Google Картах такого заведения нет
     return round(min(a, 1.0), 3)
 
 
@@ -1130,7 +1142,7 @@ def rescore(con=None):
     """Пересчитывает телефоны, «живость» и приоритет у всех заведений (быстро, ~1 с на 70 тыс.)."""
     def work(c):
         rows = c.execute("SELECT id, phone, email, socials, instagram, site_state, issues, address, chain, "
-                         "ov_conf, ov_src, osm_check, social_check, hidden_why FROM places").fetchall()
+                         "ov_conf, ov_src, osm_check, social_check, hidden_why, g_status FROM places").fetchall()
         upd = []
         for r in rows:
             kind, mobile = phone_info(r["phone"])
@@ -1888,6 +1900,152 @@ def check_site(website):
     if years and max(years) <= datetime.date.today().year - 2:
         issues.append("в подвале %d год" % max(years))
     return issues
+
+
+# ---------- проверка в Google Places: работает ли заведение ----------
+# Только поля тарифа Text Search Pro (до 5000 запросов в месяц бесплатно). Ключ хранится только в базе сервера.
+G_URL = "https://places.googleapis.com/v1/places:searchText"
+G_FIELDS = "places.id,places.displayName,places.businessStatus,places.location"
+G_LIMIT_DEFAULT = 160  # в день: ~4800 в месяц, с запасом до бесплатных 5000
+G_RECHECK_DAYS = 90
+
+
+def google_key():
+    return (global_setting("google_key") or "").strip()
+
+
+def google_limit():
+    try:
+        return max(0, int(global_setting("google_limit") or G_LIMIT_DEFAULT))
+    except ValueError:
+        return G_LIMIT_DEFAULT
+
+
+def google_left():
+    return max(0, google_limit() - used_today(0, "google"))
+
+
+def google_info():
+    key = google_key()
+    return {"has_key": bool(key), "tail": key[-4:] if key else "", "limit": google_limit(),
+            "used": used_today(0, "google")}
+
+
+class GoogleError(Exception):
+    pass
+
+
+def google_lookup(p):
+    """Ищет заведение в Google Places. -> (статус, название в Google). Тратит один запрос из дневного лимита."""
+    key = google_key()
+    if not key:
+        raise GoogleError("Ключ Google не задан.")
+    if google_left() <= 0:
+        raise GoogleError("Дневной лимит проверок в Google исчерпан (%d). Завтра обновится." % google_limit())
+    query = " ".join(x for x in (p["name"], p["address"] or "", p["city"] or "") if x)
+    body = {"textQuery": query, "languageCode": "uk", "pageSize": 5,
+            "locationBias": {"circle": {"center": {"latitude": p["lat"], "longitude": p["lon"]}, "radius": 500.0}}}
+    req = urllib.request.Request(G_URL, data=json.dumps(body).encode("utf-8"), method="POST", headers={
+        "Content-Type": "application/json", "X-Goog-Api-Key": key, "X-Goog-FieldMask": G_FIELDS})
+    count_use(0, "google")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = json.loads(e.read().decode("utf-8")).get("error", {}).get("message", "")
+        except Exception:
+            pass
+        if e.code in (400, 401, 403):
+            raise GoogleError("Google не принял ключ: %s" % (detail or e.code))
+        if e.code == 429:
+            raise GoogleError("Google просит сбавить темп (лимит запросов). Попробуйте позже.")
+        raise GoogleError("Google ответил ошибкой %s" % e.code)
+    best = None
+    for g in data.get("places") or []:
+        loc = g.get("location") or {}
+        if not loc:
+            continue
+        dist = meters(p["lat"], p["lon"], loc.get("latitude", 0), loc.get("longitude", 0))
+        gname = (g.get("displayName") or {}).get("text", "")
+        if dist < 300 and same_business(p["name"], gname) and (best is None or dist < best[0]):
+            best = (dist, g.get("businessStatus") or "OPERATIONAL", gname)
+    if not best:
+        return "NOT_FOUND", ""
+    return best[1], best[2]
+
+
+def google_save(pid, status, gname):
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    with DB_LOCK, db() as con:
+        con.execute("UPDATE places SET g_status=?, g_name=?, g_at=? WHERE id=?", (status, gname, now, pid))
+        if status == "CLOSED_PERMANENTLY":
+            con.execute("UPDATE places SET hidden=1, hidden_why='закрылось' WHERE id=?", (pid,))
+        r = con.execute("SELECT id, phone, email, socials, instagram, site_state, issues, address, chain, ov_conf, ov_src, "
+                        "osm_check, social_check, hidden_why, g_status FROM places WHERE id=?", (pid,)).fetchone()
+        if r:
+            kind, mobile = phone_info(r["phone"])
+            a = alive_score(r)
+            con.execute("UPDATE places SET alive=?, score=? WHERE id=?",
+                        (a, score_place(dict(r, phone_kind=kind, mobile=mobile, alive=a)), pid))
+    bump()
+
+
+def google_check_one(uid, pid):
+    """Проверка одного заведения при открытии черновика — если можно и ещё не проверяли. -> статус или ''."""
+    with db() as con:
+        p = con.execute("SELECT id, name, address, city, lat, lon, g_status, g_at FROM places WHERE id=?", (pid,)).fetchone()
+    if not p:
+        return ""
+    if p["g_at"] and p["g_at"] > (datetime.datetime.now() - datetime.timedelta(days=G_RECHECK_DAYS)).isoformat():
+        return p["g_status"] or ""  # уже проверено недавно — запрос не тратим
+    if not google_key() or google_left() <= 0 or not user_plan(uid)[2].get("google"):
+        return p["g_status"] or ""
+    try:
+        status, gname = google_lookup(p)
+    except GoogleError:
+        return ""
+    google_save(pid, status, gname)
+    return status
+
+
+def run_google(token, uid, filters):
+    """Проверяет в Google заведения из текущего списка (сначала самые перспективные), пока хватает дневного лимита."""
+    q = {k: str(v) for k, v in (filters or {}).items()}
+    q.pop("fresh", None)  # проверяем как раз сомнительные — фильтр актуальности не нужен
+    ids = list_ids(uid, q)
+    fresh_since = (datetime.datetime.now() - datetime.timedelta(days=G_RECHECK_DAYS)).isoformat()
+    with db() as con:
+        rows = [r for r in con.execute(
+            "SELECT id, name, address, city, lat, lon, g_at, score FROM places WHERE hidden=0 AND "
+            "(g_at IS NULL OR g_at<?) ORDER BY score DESC", (fresh_since,)) if r["id"] in ids]
+    left = google_left()
+    todo = rows[:left]
+    if not todo:
+        setj(token, msg="Все заведения этого списка уже проверены в Google" if rows else "Нечего проверять",
+             done=0, total=0)
+        if rows and not left:
+            setj(token, msg="Дневной лимит проверок в Google исчерпан (%d). Завтра обновится." % google_limit())
+        return
+    stat = {"OPERATIONAL": 0, "CLOSED_PERMANENTLY": 0, "CLOSED_TEMPORARILY": 0, "NOT_FOUND": 0}
+    setj(token, total=len(todo), done=0, msg="Проверяю в Google, работают ли заведения")
+    for n, p in enumerate(todo, 1):
+        if not alive(token):
+            return
+        try:
+            status, gname = google_lookup(p)
+        except GoogleError as e:
+            setj(token, msg=str(e))
+            break
+        google_save(p["id"], status, gname)
+        stat[status] = stat.get(status, 0) + 1
+        setj(token, done=n, msg="Google: работают %d · закрылись %d · временно закрыты %d · нет на картах %d" % (
+            stat["OPERATIONAL"], stat["CLOSED_PERMANENTLY"], stat["CLOSED_TEMPORARILY"], stat["NOT_FOUND"]))
+        pause(token, 0.15)
+    rest = len(rows) - len(todo)
+    if rest > 0 and alive(token):
+        setj(token, msg=JOBS[token]["msg"] + ". Осталось непроверенных: %d — продолжу завтра по кнопке." % rest)
 
 
 # ---------- фоновые задачи ----------
@@ -3182,7 +3340,9 @@ class Handler(BaseHTTPRequestHandler):
                 with db() as con:
                     row = con.execute("SELECT login FROM users WHERE id=?", (uid,)).fetchone()
                 me = {"login": row["login"] if row else "", "owner": uid == 1,
-                      "invite": global_setting("invite") if uid == 1 else "", "id": uid}
+                      "invite": global_setting("invite") if uid == 1 else "", "id": uid,
+                      "google": bool(user_plan(uid)[2].get("google")) and bool(google_key()),
+                      "google_info": google_info() if uid == 1 else None}
             self.reply(200, {"job": job, "rev": REV[0], "stats": stats, "settings": get_settings(uid), "me": me,
                              "categories": [[c[0], c[1]] for c in CATEGORIES], "statuses": STATUSES})
         elif url.path == "/api/places":
@@ -3220,11 +3380,14 @@ class Handler(BaseHTTPRequestHandler):
             if not p:
                 self.reply(404, {"error": "Заведение не найдено."})
             else:
+                g = google_check_one(uid, p["id"])  # проверка в Google при первом открытии (если есть ключ)
                 with db() as con:  # сколько похожих заведений в том же городе уже с сайтом
                     rivals = con.execute("SELECT count(*) FROM places WHERE kind=? AND city=? AND hidden=0 "
                                          "AND site_state IN ('site','found') AND id<>?",
                                          (p["kind"] or "", p["city"] or "", p["id"])).fetchone()[0] if p["kind"] and p["city"] else 0
-                self.reply(200, draft_variants(p, get_settings(uid), rivals))
+                out = draft_variants(p, get_settings(uid), rivals)
+                out["google"] = g or (p["g_status"] or "")
+                self.reply(200, out)
         elif url.path == "/api/members":
             self.reply(200, {"members": members_list(uid) if AUTH else []})
         elif url.path == "/api/avatar":
@@ -3346,6 +3509,26 @@ class Handler(BaseHTTPRequestHandler):
                 need_quota(uid, "check", "checks_day", "проверки сайтов")
                 start_job(uid, "check", run_check, bool(data.get("deep")), bool(data.get("insta")))
                 count_use(uid, "check")
+            elif path == "/api/google-check":
+                need_feature(uid, "google", "Проверки в Google")
+                if not google_key():
+                    raise ValueError("Ключ Google ещё не задан: владелец вписывает его в «Google-ключ».")
+                start_job(uid, "google", run_google, uid, data.get("filters") if isinstance(data.get("filters"), dict) else {})
+            elif path == "/api/google-key":
+                if AUTH and uid != 1:
+                    raise ValueError("Ключ Google задаёт только владелец.")
+                with DB_LOCK, db() as con:
+                    if "key" in data:
+                        key = str(data.get("key") or "").strip()
+                        if key and not re.match(r"^[A-Za-z0-9_\-]{20,80}$", key):
+                            raise ValueError("Это не похоже на ключ Google (он начинается с AIza…).")
+                        con.execute("INSERT INTO settings(key, value) VALUES('google_key', ?) "
+                                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key,))
+                    if data.get("limit") not in (None, ""):
+                        con.execute("INSERT INTO settings(key, value) VALUES('google_limit', ?) "
+                                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                    (str(max(0, min(1000, int(data["limit"])))),))
+                extra["google"] = google_info()
             elif path == "/api/refresh":
                 if AUTH and uid != 1:
                     raise ValueError("Обновлять всю базу может только владелец.")
@@ -3810,6 +3993,8 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     <button class="main mag" id="scan-btn" type="submit">Найти заведения</button>
     <button class="mag" id="check-btn" type="button" title="Для тех, у кого сайт не указан в карте, Zorko попробует найти сайт сам, а найденные сайты проверит">Искать и проверять сайты</button>
     <button id="stop-btn" type="button" disabled>Остановить</button>
+    <button id="google-btn" type="button" hidden title="Спросить у Google, работают ли заведения из списка ниже (сначала самые перспективные). Закрывшиеся спрячутся сами">Проверить в Google</button>
+    <button id="gkey-btn" type="button" hidden title="Ключ Google Places и дневной лимит проверок">Google-ключ</button>
     <button id="refresh-btn" type="button" hidden title="Перепроверить все города базы: закрывшиеся спрячутся, контакты обновятся">Обновить базу</button>
     <button id="ping-btn" type="button" title="Покажет, отвечают ли серверы карт вашему компьютеру">Проверить связь</button>
   </form>
@@ -3920,6 +4105,19 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   <div class="row" style="margin-top:12px;justify-content:flex-end">
     <button type="button" id="site-save" class="main">Сохранить</button>
     <button type="button" id="site-cancel">Отмена</button>
+  </div>
+</dialog>
+
+<dialog id="gkey-dlg" aria-labelledby="gkey-title">
+  <h2 id="gkey-title" style="margin:0 0 12px;font-size:20px">Проверка в Google</h2>
+  <p class="muted" id="gkey-state" style="margin:0 0 12px"></p>
+  <label>Ключ Google Places API<input id="gkey-input" type="password" autocomplete="off" placeholder="AIza…" style="width:100%"></label>
+  <label style="margin-top:10px;display:block">Проверок в день (160 ≈ 4800 в месяц — в пределах бесплатных 5000)<input id="gkey-limit" type="number" min="0" max="1000" style="width:100%"></label>
+  <p class="err" id="gkey-msg" style="margin:10px 0 0" hidden></p>
+  <div class="row" style="margin-top:12px;justify-content:flex-end">
+    <button type="button" id="gkey-del">Удалить ключ</button>
+    <button type="button" id="gkey-save" class="main">Сохранить</button>
+    <button type="button" id="gkey-cancel">Закрыть</button>
   </div>
 </dialog>
 
@@ -4162,6 +4360,9 @@ function render() {
         isClosed(p) ? el('span', { class: 'tag bad', text: p.hidden_why === 'закрылось' ? 'закрылось' : 'отмечено: закрыто' }) : null,
         !isClosed(p) ? el('span', { class: 'tag ' + ((p.alive || 0) >= .7 ? 'ok' : ''), title: 'Насколько вероятно, что заведение работает: свежая база Overture, проверка на месте по карте' + (p.osm_check ? ' (' + p.osm_check + ')' : '') + ', живые соцсети',
           text: (p.alive || 0) < .05 ? 'не подтверждено' : 'работает ' + Math.round(p.alive * 100) + '%' }) : null,
+        p.g_status && p.g_status !== 'CLOSED_PERMANENTLY' ? el('span', { class: 'tag ' + (p.g_status === 'OPERATIONAL' ? 'ok' : 'bad'),
+          title: 'Проверено в Google' + (p.g_at ? ' ' + p.g_at.slice(0, 10) : ''),
+          text: { OPERATIONAL: 'Google ✓', CLOSED_TEMPORARILY: 'Google: временно закрыто', NOT_FOUND: 'нет в Google' }[p.g_status] || '' }) : null,
         p.status !== 'new' && p.marked_at ? el('div', { class: 'muted', style: 'font-size:12px', text: 'в базе с ' + new Date(p.marked_at).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }) }) : null),
       contacts, siteCell(p), el('td', { 'data-l': 'Статус' }, sel), el('td', { 'data-l': 'Заметка' }, note),
       el('td', null, el('div', { style: 'display:flex;flex-direction:column;gap:6px;min-width:146px' },
@@ -4195,7 +4396,10 @@ async function openDraft(p) {
     for (const v of j.variants) tabs.append(el('button', { type: 'button', 'data-key': v.key, text: v.title, onclick: () => show(v) }));
     show(j.variants.find((v) => v.key === draftPick) || j.variants[0]);
     $('#draft-title').textContent = 'Черновик для «' + j.name + '»';
-    $('#draft-contact').textContent = j.contact ? ('Куда писать: ' + j.contact) : 'Контактов в карте нет: ищите через «Найти в Google»';
+    $('#draft-contact').textContent = (j.contact ? ('Куда писать: ' + j.contact) : 'Контактов в карте нет: ищите через «Найти в Google»') +
+      ({ OPERATIONAL: ' · Google: работает ✓', CLOSED_PERMANENTLY: ' · Google: ЗАКРЫТО НАВСЕГДА', CLOSED_TEMPORARILY: ' · Google: временно закрыто',
+         NOT_FOUND: ' · Google: нет на картах' }[j.google] || '');
+    if (j.google && j.google !== p.g_status) { p.g_status = j.google; }
     const box = $('#draft-links');
     box.replaceChildren();
     for (const l of linksFor(p)) {
@@ -4358,7 +4562,7 @@ $('#pe-save').addEventListener('click', async () => {
 
 // ---------- подписки ----------
 const PL_FEAT = [['scans_day', 'Поисков в день'], ['cities', 'Городов за поиск'], ['checks_day', 'Проверок сайтов в день'],
-  ['overture', 'Большая база Overture'], ['export', 'Выгрузка в CSV'], ['insta', 'Поиск Instagram']];
+  ['overture', 'Большая база Overture'], ['export', 'Выгрузка в CSV'], ['insta', 'Поиск Instagram'], ['google', 'Проверка в Google']];
 const PL_TITLE = { free: 'Free', pro: 'Pro', ultra: 'Ultra', owner: 'Владелец' };
 function planBadge(key) { return el('span', { class: 'pl pl-' + (key || 'free'), text: (PL_TITLE[key] || 'Free').toUpperCase() }); }
 let plansData = null;
@@ -4489,7 +4693,8 @@ async function refresh() {
     ready = true; statuses = s.statuses; cats = s.categories; me = s.me;
     if (me) {
       $('#me').hidden = false; $('#me-login').textContent = me.login;
-      if (me.owner) { initUsers(); $('#refresh-btn').hidden = false; }
+      if (me.owner) { initUsers(); $('#refresh-btn').hidden = false; $('#gkey-btn').hidden = false; gInfo = me.google_info; }
+      $('#google-btn').hidden = !me.google;
       initDock();
       if (me.owner && me.invite) { $('#invite-line').hidden = false; $('#invite-line').textContent = 'Код приглашения для друзей: ' + me.invite; }
       $('#job-msg').textContent = 'Выберите категории, введите город и нажмите «Найти заведения».';
@@ -4554,6 +4759,33 @@ $('#check-btn').addEventListener('click', () => act(async () => {
   toast('Ищу сайты и проверяю их. Это самая долгая часть, можно остановить в любой момент.');
 }));
 $('#stop-btn').addEventListener('click', () => act(async () => { await api('/api/stop', {}); toast('Остановлено'); }));
+let gInfo = null;
+function showGInfo() {
+  const g = gInfo || {};
+  $('#gkey-state').textContent = g.has_key ? ('Ключ сохранён (…' + g.tail + '). Сегодня проверено ' + g.used + ' из ' + g.limit + '.')
+    : 'Ключа пока нет. Вставьте ключ Google Places API — он хранится только на сервере и сюда больше не выводится.';
+  $('#gkey-limit').value = g.limit || 160;
+}
+$('#gkey-btn').addEventListener('click', () => { $('#gkey-input').value = ''; $('#gkey-msg').hidden = true; showGInfo(); $('#gkey-dlg').showModal(); });
+$('#gkey-cancel').addEventListener('click', () => $('#gkey-dlg').close());
+async function saveGKey(body) {
+  try {
+    const j = await api('/api/google-key', body);
+    gInfo = j.google; showGInfo(); $('#gkey-input').value = '';
+    $('#google-btn').hidden = !gInfo.has_key;
+    toast(gInfo.has_key ? 'Ключ Google сохранён' : 'Ключ Google удалён');
+  } catch (e) { $('#gkey-msg').textContent = e.message; $('#gkey-msg').hidden = false; }
+}
+$('#gkey-save').addEventListener('click', () => {
+  const body = { limit: $('#gkey-limit').value };
+  if ($('#gkey-input').value.trim()) body.key = $('#gkey-input').value.trim();
+  saveGKey(body);
+});
+$('#gkey-del').addEventListener('click', () => saveGKey({ key: '' }));
+$('#google-btn').addEventListener('click', () => act(async () => {
+  await api('/api/google-check', { filters: filterParams() });
+  toast('Проверяю в Google заведения из списка');
+}));
 $('#refresh-btn').addEventListener('click', () => act(async () => { await api('/api/refresh', {}); toast('Обновляю базу: перепроверяю все города'); }));
 $('#ping-btn').addEventListener('click', () => act(async () => { await api('/api/ping', {}); toast('Проверяю связь с серверами карт'); }));
 $('#csv-btn').addEventListener('click', () => act(async () => {
