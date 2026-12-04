@@ -427,6 +427,10 @@ def list_filter(q, uid=0):
     elif q.get("tab", "new") == "new":
         tab_conds.append("status='new'")
     # Актуальность по уверенности Overture: у заброшенных страниц (последний пост в 2017-м) она низкая
+    if q.get("fresh") == "g":  # только те, что Google видит работающими
+        for lst in (tab_conds, conds):
+            lst.append("g_status='OPERATIONAL'")
+            lst.append(REACHABLE_SQL)
     level = {"2": .7, "1": .5}.get(q.get("fresh") or "")
     if level:
         for lst in (tab_conds, conds):
@@ -1925,10 +1929,71 @@ def google_left():
     return max(0, google_limit() - used_today(0, "google"))
 
 
+G_AUTO_DEFAULT = 100  # из дневного лимита ночью сами проверяем столько, остальное — на кнопку и черновики
+
+
+def google_auto():
+    try:
+        return max(0, int(global_setting("google_auto") or G_AUTO_DEFAULT))
+    except ValueError:
+        return G_AUTO_DEFAULT
+
+
 def google_info():
     key = google_key()
+    try:
+        last = json.loads(global_setting("google_auto_last") or "{}")
+    except ValueError:
+        last = {}
     return {"has_key": bool(key), "tail": key[-4:] if key else "", "limit": google_limit(),
-            "used": used_today(0, "google")}
+            "used": used_today(0, "google"), "auto": google_auto(), "last": last}
+
+
+def run_google_auto(token):
+    """Ночью: проверяем в Google лучших непроверенных кандидатов из КАЖДОЙ ниши по очереди,
+    чтобы утром в любой нише были свежие подтверждённые заведения."""
+    n = min(google_auto(), google_left())
+    day = datetime.date.today().isoformat()
+    with DB_LOCK, db() as con:
+        con.execute("INSERT INTO settings(key, value) VALUES('google_auto_day', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (day,))
+    if n <= 0 or not google_key():
+        return
+    since = (datetime.datetime.now() - datetime.timedelta(days=G_RECHECK_DAYS)).isoformat()
+    with db() as con:
+        rows = con.execute(
+            "SELECT id, name, address, city, lat, lon, cat FROM places WHERE hidden=0 AND chain=0 "
+            "AND site_state IN ('none','social') AND " + REACHABLE_SQL +
+            " AND (g_at IS NULL OR g_at<?) ORDER BY score DESC", (since,)).fetchall()
+    by_cat = {}
+    for r in rows:
+        by_cat.setdefault(r["cat"] or "other", []).append(r)
+    order = [k for k, _t, _f in CATEGORIES if k in by_cat] + [k for k in by_cat if k not in CATEGORY_KEYS]
+    todo, i = [], 0
+    while len(todo) < n and any(by_cat.values()):  # по одному из каждой ниши по кругу
+        k = order[i % len(order)]
+        if by_cat.get(k):
+            todo.append(by_cat[k].pop(0))
+        i += 1
+    stat = {}
+    setj(token, total=len(todo), done=0, msg="Ночная проверка в Google по всем нишам")
+    for done, r in enumerate(todo, 1):
+        if not alive(token):
+            break
+        try:
+            status, gname = google_lookup(r)
+        except GoogleError as e:
+            setj(token, msg=str(e))
+            break
+        google_save(r["id"], status, gname)
+        cs = stat.setdefault(r["cat"] or "other", {})
+        cs[status] = cs.get(status, 0) + 1
+        setj(token, done=done)
+        pause(token, 0.2)
+    with DB_LOCK, db() as con:
+        con.execute("INSERT INTO settings(key, value) VALUES('google_auto_last', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (json.dumps({"day": day, "stat": stat}, ensure_ascii=False),))
 
 
 class GoogleError(Exception):
@@ -2556,6 +2621,9 @@ def auto_refresh():
             night = 2 <= datetime.datetime.now().hour < 6
             if AUTH and night and time.time() - last > REFRESH_DAYS * 86400 and not any(j["running"] for j in JOBS.values()):
                 start_job(0, "refresh", run_refresh)
+            elif (AUTH and night and google_key() and google_auto() > 0 and not job_of(0)["running"]
+                  and global_setting("google_auto_day") != datetime.date.today().isoformat()):
+                start_job(0, "google", run_google_auto)
         except Exception as err:
             print("auto refresh:", err)
 
@@ -3524,6 +3592,10 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError("Это не похоже на ключ Google (он начинается с AIza…).")
                         con.execute("INSERT INTO settings(key, value) VALUES('google_key', ?) "
                                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key,))
+                    if data.get("auto") not in (None, ""):
+                        con.execute("INSERT INTO settings(key, value) VALUES('google_auto', ?) "
+                                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                    (str(max(0, min(1000, int(data["auto"])))),))
                     if data.get("limit") not in (None, ""):
                         con.execute("INSERT INTO settings(key, value) VALUES('google_limit', ?) "
                                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -4056,7 +4128,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
       <option value="new">Сначала новые</option>
     </select></label>
     <label class="grow">Поиск по названию и адресу<input id="f-text" type="search"></label>
-    <label title="Многие заведения в старой карте уже закрылись. «Подтверждённые» — те, что есть и в свежей базе Overture">Актуальность<select id="f-fresh"><option value="2">Самые надёжные</option><option value="1">Подтверждённые</option><option value="">Все, вкл. старые</option></select></label>
+    <label title="Многие заведения в старой карте уже закрылись. «Подтверждённые» — те, что есть и в свежей базе Overture">Актуальность<select id="f-fresh"><option value="g">Работают по Google</option><option value="2">Самые надёжные</option><option value="1">Подтверждённые</option><option value="">Все, вкл. старые</option></select></label>
     <label>Ниша<select id="f-cat"><option value="">Как в поиске</option><option value="all">Все ниши</option></select></label>
     <label>Контакты<select id="f-contact"><option value="">Любые</option><option value="any">Есть хоть какой-то</option><option value="phone">Есть телефон</option><option value="insta">Есть Instagram</option></select></label>
     <label class="check"><input id="f-chain" type="checkbox" checked> Скрыть сети</label>
@@ -4113,6 +4185,8 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   <p class="muted" id="gkey-state" style="margin:0 0 12px"></p>
   <label>Ключ Google Places API<input id="gkey-input" type="password" autocomplete="off" placeholder="AIza…" style="width:100%"></label>
   <label style="margin-top:10px;display:block">Проверок в день (160 ≈ 4800 в месяц — в пределах бесплатных 5000)<input id="gkey-limit" type="number" min="0" max="1000" style="width:100%"></label>
+  <label style="margin-top:10px;display:block">Из них каждую ночь сам проверять по всем нишам (остальное — на кнопку и «Написать»)<input id="gkey-auto" type="number" min="0" max="1000" style="width:100%"></label>
+  <p class="muted" id="gkey-last" style="margin:10px 0 0"></p>
   <p class="err" id="gkey-msg" style="margin:10px 0 0" hidden></p>
   <div class="row" style="margin-top:12px;justify-content:flex-end">
     <button type="button" id="gkey-del">Удалить ключ</button>
@@ -4765,6 +4839,10 @@ function showGInfo() {
   $('#gkey-state').textContent = g.has_key ? ('Ключ сохранён (…' + g.tail + '). Сегодня проверено ' + g.used + ' из ' + g.limit + '.')
     : 'Ключа пока нет. Вставьте ключ Google Places API — он хранится только на сервере и сюда больше не выводится.';
   $('#gkey-limit').value = g.limit || 160;
+  $('#gkey-auto').value = g.auto != null ? g.auto : 100;
+  const st = (g.last && g.last.stat) || {}, names = Object.fromEntries((cats || []).map((c) => [c[0], c[1]]));
+  const parts = Object.entries(st).map(([k, v]) => (names[k] || k) + ': ✓' + (v.OPERATIONAL || 0) + ' ✗' + ((v.CLOSED_PERMANENTLY || 0) + (v.NOT_FOUND || 0)));
+  $('#gkey-last').textContent = g.last && g.last.day ? ('Ночная проверка ' + g.last.day + ' (✓ работают, ✗ закрыты или нет на картах) — ' + (parts.join(' · ') || 'нечего было проверять')) : 'Ночная проверка ещё не запускалась: первая пройдёт этой ночью (2:00–6:00).';
 }
 $('#gkey-btn').addEventListener('click', () => { $('#gkey-input').value = ''; $('#gkey-msg').hidden = true; showGInfo(); $('#gkey-dlg').showModal(); });
 $('#gkey-cancel').addEventListener('click', () => $('#gkey-dlg').close());
@@ -4777,7 +4855,7 @@ async function saveGKey(body) {
   } catch (e) { $('#gkey-msg').textContent = e.message; $('#gkey-msg').hidden = false; }
 }
 $('#gkey-save').addEventListener('click', () => {
-  const body = { limit: $('#gkey-limit').value };
+  const body = { limit: $('#gkey-limit').value, auto: $('#gkey-auto').value };
   if ($('#gkey-input').value.trim()) body.key = $('#gkey-input').value.trim();
   saveGKey(body);
 });
