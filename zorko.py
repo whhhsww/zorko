@@ -1875,6 +1875,7 @@ def check_site(website):
         return ["адрес сайта некорректный"]
     rest = url.split("://", 1)[1]
     issues = []
+    t0 = time.time()
     try:
         html, final = fetch_page("https://" + rest)
         if final.lower().startswith("http://"):
@@ -1892,6 +1893,9 @@ def check_site(website):
         return issues + ["сайт ведёт в соцсеть"]
     if any(w in text for w in PARKED):
         return issues + ["домен есть, сайта нет"]
+    secs = time.time() - t0
+    if secs > 4:
+        issues.append("грузится %d сек" % round(secs))
     if len(text) < 200:
         issues.append("на странице почти нет текста")
     if not re.search(r"<meta[^>]+name\s*=\s*[\"']?viewport", low):
@@ -1900,6 +1904,11 @@ def check_site(website):
         if any(m in low or m in final.lower() for m in marks):
             issues.append("сайт на конструкторе (%s)" % builder)
             break
+    if "tel:" not in low:
+        issues.append("нет кнопки звонка")
+    if not re.search(r"<meta[^>]+name\s*=\s*[\"']?description[^>]+content\s*=\s*[\"']\s*[^\"'\s]", low) and \
+            not re.search(r"<meta[^>]+content\s*=\s*[\"']\s*[^\"'\s][^>]+name\s*=\s*[\"']?description", low):
+        issues.append("нет описания для Google")
     years = []
     for m in re.finditer(r"(?:©|&copy;|\(c\)|copyright)[^<]{0,40}?((?:19|20)\d{2})(?:\s*[-–—]\s*((?:19|20)\d{2}))?", low):
         years.append(int(m.group(2) or m.group(1)))
@@ -3095,7 +3104,26 @@ ISSUE_WORDS = {
                                      "ua": "на сторінці майже немає інформації про вас"},
     "адрес сайта некорректный": {"ru": "адрес сайта в справочниках записан с ошибкой",
                                  "ua": "адреса сайту в довідниках записана з помилкою"},
+    "нет кнопки звонка": {"ru": "с телефона нельзя позвонить вам в одно касание — номер приходится копировать",
+                          "ua": "з телефона не можна подзвонити вам в один дотик — номер доводиться копіювати"},
+    "нет описания для Google": {"ru": "у сайта нет описания для Google, поэтому в поиске он показывается хуже конкурентов",
+                                "ua": "у сайту немає опису для Google, тому в пошуку він показується гірше за конкурентів"},
 }
+
+BROKEN = ("сайт не открывается", "домен есть, сайта нет", "сайт ведёт в соцсеть", "адрес сайта некорректный")
+
+
+def site_verdict(p, issues):
+    """Что с сайтом: none — нет, social — только соцсети, broken — не работает, bad — есть проблемы,
+    ok — в порядке, unchecked — ещё не проверяли."""
+    state = p["site_state"] or "none"
+    if state not in ("site", "found"):
+        return state if state == "social" else "none"
+    if any(i in BROKEN for i in issues):
+        return "broken"
+    if not p["checked_at"]:
+        return "unchecked"
+    return "bad" if issues else "ok"
 
 
 KIND_UA.setdefault('супермаркет', 'супермаркет')
@@ -3161,20 +3189,53 @@ def benefits_for(kind, lang):
     return DEFAULT_BENEFIT[lang]
 
 
+def issue_phrase(issue, lang):
+    """Одна находка проверки — живой фразой с последствием для клиента. Неизвестная — None."""
+    if issue in ISSUE_WORDS:
+        return ISSUE_WORDS[issue][lang]
+    year = re.search(r"в подвале (\d{4}) год", issue)
+    if year:
+        return ({"ru": "последнее обновление на нём датировано %s годом — люди думают, что заведение заброшено",
+                 "ua": "останнє оновлення на ньому датоване %s роком — люди думають, що заклад покинутий"}[lang]) % year.group(1)
+    builder = re.search(r"конструкторе \(([^)]+)\)", issue)
+    if builder:
+        return ({"ru": "он собран на конструкторе %s — выглядит шаблонно, и его легко обогнать",
+                 "ua": "він зібраний на конструкторі %s — виглядає шаблонно, і його легко обігнати"}[lang]) % builder.group(1)
+    slow = re.search(r"грузится (\d+) сек", issue)
+    if slow:
+        return ({"ru": "он грузится %s секунд — половина людей закрывает страницу уже после трёх",
+                 "ua": "він вантажиться %s секунд — половина людей закриває сторінку вже після трьох"}[lang]) % slow.group(1)
+    return None
+
+
 def issue_words(issues, lang):
-    """Переводит находку проверки в живую фразу."""
+    """Первая находка проверки живой фразой."""
     for issue in issues:
-        if issue in ISSUE_WORDS:
-            return ISSUE_WORDS[issue][lang]
-        year = re.search(r"в подвале (\d{4}) год", issue)
-        if year:
-            return ({"ru": "последнее обновление на нём датировано %s годом",
-                     "ua": "останнє оновлення на ньому датоване %s роком"}[lang]) % year.group(1)
-        builder = re.search(r"конструкторе \(([^)]+)\)", issue)
-        if builder:
-            return ({"ru": "он собран на конструкторе %s, и его легко обогнать",
-                     "ua": "він зібраний на конструкторі %s, і його легко обігнати"}[lang]) % builder.group(1)
+        w = issue_phrase(issue, lang)
+        if w:
+            return w
     return {"ru": "есть что улучшить", "ua": "є що покращити"}[lang]
+
+
+SITE_RECHECK_DAYS = 14
+
+
+def analyze_site_now(uid, p):
+    """Перед черновиком проверяем сайт заведения, если не проверяли последние 2 недели. -> свежая строка."""
+    if p["site_state"] not in ("site", "found"):
+        return p
+    since = (datetime.datetime.now() - datetime.timedelta(days=SITE_RECHECK_DAYS)).isoformat()
+    if p["checked_at"] and p["checked_at"] > since:
+        return p
+    issues = check_site(p["website"] or p["found_site"])
+    with DB_LOCK, db() as con:
+        row = con.execute("SELECT * FROM places WHERE id=?", (p["id"],)).fetchone()
+        if row:
+            con.execute("UPDATE places SET issues=?, checked_at=?, score=? WHERE id=?",
+                        (json.dumps(issues, ensure_ascii=False), now(), score_place(dict(row, issues=issues)), p["id"]))
+        p2 = con.execute(PLACE_SELECT + "WHERE p.id=?", (uid, p["id"])).fetchone()
+    bump()
+    return p2 or p
 
 
 def contact_line(p):
@@ -3194,7 +3255,10 @@ def draft_variants(p, settings, rivals=0):
     city, kind = (p["city"] or ""), (p["kind"] or "")
     issues = json.loads(p["issues"] or "[]")
     site = (p["website"] or p["found_site"] or "").replace("https://", "").replace("http://", "").rstrip("/")
-    has_site = p["site_state"] in ("site", "found")
+    verdict = site_verdict(p, issues)
+    # сайт, который не открывается, для клиента — всё равно что нет сайта: продаём новый, а не переделку
+    has_site = verdict in ("bad", "ok", "unchecked")
+    phrases = [w for w in (issue_phrase(i, lang) for i in issues) if w]
     me = (settings.get("my_name") or "").strip()
     offer = (settings.get("offer") or "").strip()
     b1, b2, b3 = benefits_for(kind, lang)
@@ -3224,14 +3288,28 @@ def draft_variants(p, settings, rivals=0):
               "Нашёл «%s» — у вас есть страница в соцсети, но своего сайта нет.") % name,
             T("Бачу «%s» у соцмережах, а сайту, де все зібрано в одному місці, у вас немає.",
               "Вижу «%s» в соцсетях, а сайта, где всё собрано в одном месте, у вас нет.") % name], 1)
-    elif issues:
+    elif verdict == "broken":
+        intro = pick([
+            T("Хотів зайти на ваш сайт (%s), а %s.", "Хотел зайти на ваш сайт (%s), а %s.") % (site, issue_words(issues, lang)),
+            T("Знайшов «%s» на карті, перейшов на сайт %s — а %s.",
+              "Нашёл «%s» на карте, перешёл на сайт %s — а %s.") % (name, site, issue_words(issues, lang))], 1)
+    elif verdict == "bad" and len(phrases) >= 2:
+        intro = T("Подивився ваш сайт (%s) і знайшов %d проблеми, через які ви втрачаєте клієнтів:\n%s",
+                  "Посмотрел ваш сайт (%s) и нашёл %d проблемы, из-за которых вы теряете клиентов:\n%s") % (
+                      site, len(phrases[:4]), "\n".join("❌ " + cap(w) for w in phrases[:4]))
+    elif verdict == "bad":
         intro = T("Подивився ваш сайт (%s) — %s.", "Посмотрел ваш сайт (%s) — %s.") % (site, issue_words(issues, lang))
     else:
         intro = T("Подивився ваш сайт (%s): він працює, але клієнтів з нього ви втрачаєте більше, ніж могли б.",
                   "Посмотрел ваш сайт (%s): он работает, но клиентов с него вы теряете больше, чем могли бы.") % site
 
     # ---------- боль: что они теряют прямо сейчас
-    if has_site:
+    if verdict == "broken":
+        loss = T("Адресу сайту люди бачать у Google і на картах, переходять — і отримують помилку. Це гірше, ніж зовсім без сайту: "
+                 "людина вирішує, що заклад закрився, і йде до конкурента.",
+                 "Адрес сайта люди видят в Google и на картах, переходят — и получают ошибку. Это хуже, чем вовсе без сайта: "
+                 "человек решает, что заведение закрылось, и уходит к конкуренту.")
+    elif has_site:
         loss = T("Більшість людей відкривають сайт з телефона і за 3–5 секунд вирішують: лишитися чи піти до конкурента. "
                  "Якщо головне не видно одразу — вони йдуть.",
                  "Большинство людей открывают сайт с телефона и за 3–5 секунд решают: остаться или уйти к конкуренту. "
@@ -3247,7 +3325,7 @@ def draft_variants(p, settings, rivals=0):
               "Прежде чем прийти, человек гуглит заведение. Не нашёл сайт — открыл соседнее, где всё видно. "
               "Так вы каждый день отдаёте клиентов конкурентам, даже не зная об этом.")], 2)
     rival = ""
-    if rivals >= 3 and city and not has_site:
+    if rivals >= 3 and city and verdict in ("none", "social", "broken"):
         rival = T("Конкурентів із сайтом%s: уже %d — і саме вони забирають тих, хто шукає «%s».",
                   "Конкурентов с сайтом%s: уже %d — и именно они забирают тех, кто ищет «%s».") % (
                       in_city, rivals, query)
@@ -3274,6 +3352,8 @@ def draft_variants(p, settings, rivals=0):
     bullets = lambda items, mark: "\n".join("%s %s" % (mark, cap(x)) for x in items)
     head = T("Що дасть вам сайт:", "Что даст вам сайт:") if not has_site else \
         T("Що зміниться після переробки:", "Что изменится после переделки:")
+    if verdict == "broken":
+        head = T("Що дасть вам новий робочий сайт:", "Что даст вам новый рабочий сайт:")
 
     payback = T("Сайт окупається, якщо приводить хоча б 2–3 нових клієнтів на місяць, а далі працює на вас роками. "
                 "Кожен місяць без нього — це клієнти, які вже пішли до інших.",
@@ -3299,8 +3379,13 @@ def draft_variants(p, settings, rivals=0):
     letter = letter.replace(" \n\n", "\n\n")
     subject = (T("«%s»: ви втрачаєте клієнтів без сайту", "«%s»: вы теряете клиентов без сайта") if not has_site else
                T("«%s»: що заважає сайту приводити клієнтів", "«%s»: что мешает сайту приводить клиентов")) % name
+    if verdict == "broken":
+        subject = T("«%s»: ваш сайт не працює", "«%s»: ваш сайт не работает") % name
 
     # ---------- разговор по телефону с ответами на возражения
+    call_intro = intro
+    if verdict == "bad" and len(phrases) >= 2:  # в разговоре список не зачитаешь — перечисляем через «;»
+        call_intro = T("Подивився ваш сайт (%s): %s.", "Посмотрел ваш сайт (%s): %s.") % (site, "; ".join(phrases[:3]))
     if ua:
         call = ("Розмова з «%s»\n\n"
                 "1. Доброго дня! Мене звати%s. %s Хвилинку, по справі вашого закладу.\n"
@@ -3318,7 +3403,7 @@ def draft_variants(p, settings, rivals=0):
                 "• «Нам не треба» / «Подумаємо» — «Розумію. Давайте я просто надішлю макет — подивитеся, коли буде час, "
                 "і вирішите. На який номер?»") % (
                     name, (" " + me) if me else "", who,
-                    intro if has_site else T("Знайшов вас на карті%s. Підкажіть, сайт у вас є?", "") % in_city,
+                    call_intro if (has_site or verdict == "broken") else T("Знайшов вас на карті%s. Підкажіть, сайт у вас є?", "") % in_city,
                     loss, (" " + rival) if rival else "", found, b1, buttons, free, query)
     else:
         call = ("Разговор с «%s»\n\n"
@@ -3337,13 +3422,14 @@ def draft_variants(p, settings, rivals=0):
                 "• «Нам не надо» / «Подумаем» — «Понимаю. Давайте я просто пришлю макет — посмотрите, когда будет время, "
                 "и решите. На какой номер?»") % (
                     name, (" " + me) if me else "", who,
-                    intro if has_site else "Нашёл вас на карте%s. Подскажите, сайт у вас есть?" % in_city,
+                    call_intro if (has_site or verdict == "broken") else "Нашёл вас на карте%s. Подскажите, сайт у вас есть?" % in_city,
                     loss, (" " + rival) if rival else "", found, b1, buttons, free, query)
     titles = T(("Коротко: Telegram, Viber, Instagram", "Лист на пошту", "Що сказати по телефону"),
                ("Коротко: Telegram, Viber, Instagram", "Письмо на почту", "Что сказать по телефону"))
     return {
         "name": p["name"],
         "contact": contact_line(p),
+        "analysis": {"verdict": verdict, "site": site, "issues": issues},
         "variants": [
             {"key": "short", "title": titles[0], "text": short},
             {"key": "mail", "title": titles[1], "text": T("Тема: %s\n\n%s", "Тема: %s\n\n%s") % (subject, letter)},
@@ -3536,6 +3622,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(404, {"error": "Заведение не найдено."})
             else:
                 g = google_check_one(uid, p["id"])  # проверка в Google при первом открытии (если есть ключ)
+                p = analyze_site_now(uid, p)  # сайт есть — смотрим, рабочий ли он и что в нём не так
                 with db() as con:  # сколько похожих заведений в том же городе уже с сайтом
                     rivals = con.execute("SELECT count(*) FROM places WHERE kind=? AND city=? AND hidden=0 "
                                          "AND site_state IN ('site','found') AND id<>?",
@@ -4254,6 +4341,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 <dialog id="draft-dlg" aria-labelledby="draft-title">
   <h2 id="draft-title" style="margin:0 0 4px;font-size:20px">Черновик сообщения</h2>
   <div class="muted" id="draft-contact"></div>
+  <div id="draft-analysis" style="margin-top:6px;font-size:14px"></div>
   <div class="row" id="draft-links" style="margin:10px 0 12px;gap:8px"></div>
   <div class="row" id="draft-tabs" role="group" aria-label="Вид сообщения" style="margin-bottom:12px"></div>
   <textarea id="draft-text" aria-label="Текст черновика"></textarea>
@@ -4563,6 +4651,8 @@ let draftPick = 'short';
 async function openDraft(p) {
   try {
     draftPlace = p;
+    const hasSite = p.site_state === 'site' || p.site_state === 'found';
+    if (hasSite) toast('Проверяю их сайт…');
     const j = await api('/api/draft?id=' + encodeURIComponent(p.id));
     const tabs = $('#draft-tabs');
     tabs.replaceChildren();
@@ -4579,6 +4669,14 @@ async function openDraft(p) {
     $('#draft-contact').textContent = (j.contact ? ('Куда писать: ' + j.contact) : 'Контактов в карте нет: ищите через «Найти в Google»') +
       ({ OPERATIONAL: ' · Google: работает ✓', CLOSED_PERMANENTLY: ' · Google: ЗАКРЫТО НАВСЕГДА', CLOSED_TEMPORARILY: ' · Google: временно закрыто',
          NOT_FOUND: ' · Google: нет на картах' }[j.google] || '');
+    const an = j.analysis || {}, iss = (an.issues || []).join(', ');
+    $('#draft-analysis').textContent = 'Анализ: ' + ({
+      none: '🔴 сайта нет — текст про то, что даст сайт',
+      social: '🔴 только соцсети, своего сайта нет — текст про то, что даст сайт',
+      broken: '⚫ сайт не работает (' + iss + ') — текст про новый рабочий сайт',
+      bad: '🟠 плохой сайт: ' + iss + ' — текст про переделку',
+      ok: '🟢 сайт в порядке — продать сложнее, может, лучше пропустить',
+      unchecked: '⚪ сайт не удалось проверить' }[an.verdict] || '—');
     if (j.google && j.google !== p.g_status) { p.g_status = j.google; }
     if (j.place) Object.assign(p, j.place);  // Google мог добавить Instagram или телефон
     const box = $('#draft-links');
