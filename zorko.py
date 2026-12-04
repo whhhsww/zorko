@@ -4459,7 +4459,8 @@ function linksFor(p) {
   // (DuckDuckGo «!ducky» перекидывает на первый результат без страницы поиска; на телефоне откроется приложение)
   // аккаунт неизвестен — открываем список найденных профилей (только профили, без постов и видео):
   // прыжок на первый результат иногда приводил к чужим аккаунтам
-  else if (!seen.has('Instagram')) add('Instagram (найти)', 'https://duckduckgo.com/?q=' + encodeURIComponent('site:instagram.com "' + p.name + '" ' + (p.city || '') + ' -inurl:p -inurl:reel -inurl:reels -inurl:explore -inurl:stories -inurl:tv'));
+  else if (!seen.has('Instagram')) add('Instagram (найти)', 'https://duckduckgo.com/?q=' + encodeURIComponent('site:instagram.com ' + String(p.name || '').replace(/[^0-9A-Za-zА-Яа-яЁёІіЇїЄєҐґ']+/g, ' ').trim() + ' ' + (p.city || '')));
+  // простой запрос без кавычек и фильтров: кавычки требуют точного названия, а -inurl отрезали почти всё
   // мессенджеры — только на мобильный: на городской номер их не бывает
   const m = p.mobile || '';
   if (m) { add('Telegram', 'https://t.me/+' + m); add('Viber', 'viber://chat?number=%2B' + m); add('WhatsApp', 'https://wa.me/' + m); }
