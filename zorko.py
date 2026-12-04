@@ -260,7 +260,9 @@ COLUMNS = [
     ("ov_src", "TEXT DEFAULT ''"),
     ("g_status", "TEXT DEFAULT ''"),  # что говорит Google: OPERATIONAL / CLOSED_TEMPORARILY / CLOSED_PERMANENTLY / NOT_FOUND
     ("g_at", "TEXT"),                 # когда проверяли в Google
-    ("g_name", "TEXT DEFAULT ''"),    # как заведение называется в Google  # источники Overture через | : meta (страница Facebook), Microsoft, Foursquare...  # уверенность Overture, что место существует: от 0.5 — «подтверждено»
+    ("g_name", "TEXT DEFAULT ''"),    # как заведение называется в Google
+    ("g_id", "TEXT DEFAULT ''"),      # id места в Google — по нему берём сайт и телефон
+    ("g_det_at", "TEXT"),             # когда брали контакты из Google  # источники Overture через | : meta (страница Facebook), Microsoft, Foursquare...  # уверенность Overture, что место существует: от 0.5 — «подтверждено»
     ("social_check", "TEXT DEFAULT ''"),  # {"telegram": "ok"/"dead"/"?"} — живы ли ссылки на соцсети
     ("social_at", "TEXT"),
     ("osm_check", "INTEGER DEFAULT 0"),  # год последней проверки на месте по карте (check_date, survey:date)
@@ -1946,7 +1948,8 @@ def google_info():
     except ValueError:
         last = {}
     return {"has_key": bool(key), "tail": key[-4:] if key else "", "limit": google_limit(),
-            "used": used_today(0, "google"), "auto": google_auto(), "last": last}
+            "used": used_today(0, "google"), "auto": google_auto(), "last": last,
+            "det_limit": google_det_limit(), "det_used": used_today(0, "gdetails")}
 
 
 def run_google_auto(token):
@@ -1981,13 +1984,16 @@ def run_google_auto(token):
         if not alive(token):
             break
         try:
-            status, gname = google_lookup(r)
+            status, gname, gid = google_lookup(r)
         except GoogleError as e:
             setj(token, msg=str(e))
             break
-        google_save(r["id"], status, gname)
+        google_save(r["id"], status, gname, gid)
         cs = stat.setdefault(r["cat"] or "other", {})
         cs[status] = cs.get(status, 0) + 1
+        if status == "OPERATIONAL" and want_contacts(r["id"]):
+            for w in google_contacts(r["id"]):
+                cs["+" + w] = cs.get("+" + w, 0) + 1
         setj(token, done=done)
         pause(token, 0.2)
     with DB_LOCK, db() as con:
@@ -2035,16 +2041,16 @@ def google_lookup(p):
         dist = meters(p["lat"], p["lon"], loc.get("latitude", 0), loc.get("longitude", 0))
         gname = (g.get("displayName") or {}).get("text", "")
         if dist < 300 and same_business(p["name"], gname) and (best is None or dist < best[0]):
-            best = (dist, g.get("businessStatus") or "OPERATIONAL", gname)
+            best = (dist, g.get("businessStatus") or "OPERATIONAL", gname, g.get("id") or "")
     if not best:
-        return "NOT_FOUND", ""
-    return best[1], best[2]
+        return "NOT_FOUND", "", ""
+    return best[1], best[2], best[3]
 
 
-def google_save(pid, status, gname):
+def google_save(pid, status, gname, gid=""):
     now = datetime.datetime.now().isoformat(timespec="seconds")
     with DB_LOCK, db() as con:
-        con.execute("UPDATE places SET g_status=?, g_name=?, g_at=? WHERE id=?", (status, gname, now, pid))
+        con.execute("UPDATE places SET g_status=?, g_name=?, g_at=?, g_id=? WHERE id=?", (status, gname, now, gid, pid))
         if status == "CLOSED_PERMANENTLY":
             con.execute("UPDATE places SET hidden=1, hidden_why='закрылось' WHERE id=?", (pid,))
         r = con.execute("SELECT id, phone, email, socials, instagram, site_state, issues, address, chain, ov_conf, ov_src, "
@@ -2055,6 +2061,80 @@ def google_save(pid, status, gname):
             con.execute("UPDATE places SET alive=?, score=? WHERE id=?",
                         (a, score_place(dict(r, phone_kind=kind, mobile=mobile, alive=a)), pid))
     bump()
+
+
+# ---------- контакты из Google: сайт (часто это Instagram) и телефон ----------
+# Поля websiteUri и телефон — тариф Place Details Enterprise: бесплатно 1000 в месяц, поэтому лимит 30 в день.
+G_DET_DEFAULT = 30
+
+
+def google_det_limit():
+    try:
+        return max(0, int(global_setting("google_det_limit") or G_DET_DEFAULT))
+    except ValueError:
+        return G_DET_DEFAULT
+
+
+def google_det_left():
+    return max(0, google_det_limit() - used_today(0, "gdetails"))
+
+
+def google_contacts(pid):
+    """Берёт из Google сайт и телефон работающего заведения и дописывает недостающее.
+    -> что добавили (список слов) или [] . Тратит один запрос из лимита контактов."""
+    key = google_key()
+    if not key or google_det_left() <= 0:
+        return []
+    with db() as con:
+        o = con.execute("SELECT id, phone, email, website, found_site, socials, instagram, site_state, ov_id, "
+                        "g_id, g_status FROM places WHERE id=?", (pid,)).fetchone()
+    if not o or not o["g_id"] or o["g_status"] != "OPERATIONAL":
+        return []
+    req = urllib.request.Request("https://places.googleapis.com/v1/places/" + urllib.parse.quote(o["g_id"]), headers={
+        "X-Goog-Api-Key": key, "X-Goog-FieldMask": "websiteUri,internationalPhoneNumber,nationalPhoneNumber"})
+    count_use(0, "gdetails")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return []
+    web = (d.get("websiteUri") or "").strip()
+    phone = (d.get("internationalPhoneNumber") or d.get("nationalPhoneNumber") or "").strip()
+    fake = {"websites": web, "socials": "", "phones": phone, "emails": "", "cat": "", "id": o["ov_id"] or "",
+            "name": "", "lat": 0, "lon": 0, "addr": "", "country": "", "brand": None}
+    np = ov_place(fake, "", "")
+    np["ov_id"] = o["ov_id"]
+    added = []
+    if np["instagram"] and not o["instagram"]:
+        added.append("Instagram")
+    if np["phone"] and not o["phone"]:
+        added.append("телефон")
+    if np["website"] and not o["website"] and not o["found_site"]:
+        added.append("сайт")
+    elif np["socials"] and np["socials"].split(":")[0] + ":" not in (o["socials"] or "") and not np["instagram"]:
+        added.append(np["socials"].split(":")[0])
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    with DB_LOCK, db() as con:
+        ov_enrich(con, dict(o), np)
+        con.execute("UPDATE places SET g_det_at=? WHERE id=?", (now, pid))
+        if "сайт" in added:
+            con.execute("UPDATE places SET found_how='из Google' WHERE id=?", (pid,))
+        r = con.execute("SELECT id, phone, email, socials, instagram, site_state, issues, address, chain, ov_conf, ov_src, "
+                        "osm_check, social_check, hidden_why, g_status FROM places WHERE id=?", (pid,)).fetchone()
+        kind, mobile = phone_info(r["phone"])
+        a = alive_score(r)
+        con.execute("UPDATE places SET phone_kind=?, mobile=?, alive=?, score=? WHERE id=?",
+                    (kind, mobile, a, score_place(dict(r, phone_kind=kind, mobile=mobile, alive=a)), pid))
+    bump()
+    return added
+
+
+def want_contacts(pid):
+    """Стоит ли тратить запрос контактов: у работающего заведения нет Instagram или нет телефона."""
+    with db() as con:
+        r = con.execute("SELECT instagram, socials, phone, g_det_at FROM places WHERE id=?", (pid,)).fetchone()
+    return bool(r) and not r["g_det_at"] and (not (r["instagram"] or "instagram" in (r["socials"] or ""))
+                                              or not r["phone"])
 
 
 def google_check_one(uid, pid):
@@ -2068,10 +2148,12 @@ def google_check_one(uid, pid):
     if not google_key() or google_left() <= 0 or not user_plan(uid)[2].get("google"):
         return p["g_status"] or ""
     try:
-        status, gname = google_lookup(p)
+        status, gname, gid = google_lookup(p)
     except GoogleError:
         return ""
-    google_save(pid, status, gname)
+    google_save(pid, status, gname, gid)
+    if status == "OPERATIONAL" and want_contacts(pid):
+        google_contacts(pid)
     return status
 
 
@@ -2099,14 +2181,19 @@ def run_google(token, uid, filters):
         if not alive(token):
             return
         try:
-            status, gname = google_lookup(p)
+            status, gname, gid = google_lookup(p)
         except GoogleError as e:
             setj(token, msg=str(e))
             break
-        google_save(p["id"], status, gname)
+        google_save(p["id"], status, gname, gid)
         stat[status] = stat.get(status, 0) + 1
-        setj(token, done=n, msg="Google: работают %d · закрылись %d · временно закрыты %d · нет на картах %d" % (
-            stat["OPERATIONAL"], stat["CLOSED_PERMANENTLY"], stat["CLOSED_TEMPORARILY"], stat["NOT_FOUND"]))
+        if status == "OPERATIONAL" and want_contacts(p["id"]):
+            for w in google_contacts(p["id"]):
+                stat["+" + w] = stat.get("+" + w, 0) + 1
+        found = " · ".join("%s +%d" % (k[1:], v) for k, v in stat.items() if k.startswith("+"))
+        setj(token, done=n, msg="Google: работают %d · закрылись %d · временно закрыты %d · нет на картах %d%s" % (
+            stat["OPERATIONAL"], stat["CLOSED_PERMANENTLY"], stat["CLOSED_TEMPORARILY"], stat["NOT_FOUND"],
+            (". Нашли контакты: " + found) if found else ""))
         pause(token, 0.15)
     rest = len(rows) - len(todo)
     if rest > 0 and alive(token):
@@ -3455,6 +3542,11 @@ class Handler(BaseHTTPRequestHandler):
                                          (p["kind"] or "", p["city"] or "", p["id"])).fetchone()[0] if p["kind"] and p["city"] else 0
                 out = draft_variants(p, get_settings(uid), rivals)
                 out["google"] = g or (p["g_status"] or "")
+                with db() as con:
+                    fresh = con.execute(PLACE_SELECT + "WHERE p.id=?", (uid, p["id"])).fetchone()
+                if fresh:
+                    out["contact"] = contact_line(fresh)
+                    out["place"] = {k: fresh[k] for k in ("instagram", "socials", "phone", "mobile", "phone_kind", "email", "site_state", "found_site")}
                 self.reply(200, out)
         elif url.path == "/api/members":
             self.reply(200, {"members": members_list(uid) if AUTH else []})
@@ -3592,6 +3684,10 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError("Это не похоже на ключ Google (он начинается с AIza…).")
                         con.execute("INSERT INTO settings(key, value) VALUES('google_key', ?) "
                                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key,))
+                    if data.get("det") not in (None, ""):
+                        con.execute("INSERT INTO settings(key, value) VALUES('google_det_limit', ?) "
+                                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                    (str(max(0, min(32, int(data["det"])))),))
                     if data.get("auto") not in (None, ""):
                         con.execute("INSERT INTO settings(key, value) VALUES('google_auto', ?) "
                                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -4186,6 +4282,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   <label>Ключ Google Places API<input id="gkey-input" type="password" autocomplete="off" placeholder="AIza…" style="width:100%"></label>
   <label style="margin-top:10px;display:block">Проверок в день (160 ≈ 4800 в месяц — в пределах бесплатных 5000)<input id="gkey-limit" type="number" min="0" max="1000" style="width:100%"></label>
   <label style="margin-top:10px;display:block">Из них каждую ночь сам проверять по всем нишам (остальное — на кнопку и «Написать»)<input id="gkey-auto" type="number" min="0" max="1000" style="width:100%"></label>
+  <label style="margin-top:10px;display:block">Контакты из Google в день: Instagram, сайт, телефон (до 32 — в пределах бесплатных 1000 в месяц)<input id="gkey-det" type="number" min="0" max="32" style="width:100%"></label>
   <p class="muted" id="gkey-last" style="margin:10px 0 0"></p>
   <p class="err" id="gkey-msg" style="margin:10px 0 0" hidden></p>
   <div class="row" style="margin-top:12px;justify-content:flex-end">
@@ -4474,6 +4571,7 @@ async function openDraft(p) {
       ({ OPERATIONAL: ' · Google: работает ✓', CLOSED_PERMANENTLY: ' · Google: ЗАКРЫТО НАВСЕГДА', CLOSED_TEMPORARILY: ' · Google: временно закрыто',
          NOT_FOUND: ' · Google: нет на картах' }[j.google] || '');
     if (j.google && j.google !== p.g_status) { p.g_status = j.google; }
+    if (j.place) Object.assign(p, j.place);  // Google мог добавить Instagram или телефон
     const box = $('#draft-links');
     box.replaceChildren();
     for (const l of linksFor(p)) {
@@ -4840,8 +4938,11 @@ function showGInfo() {
     : 'Ключа пока нет. Вставьте ключ Google Places API — он хранится только на сервере и сюда больше не выводится.';
   $('#gkey-limit').value = g.limit || 160;
   $('#gkey-auto').value = g.auto != null ? g.auto : 100;
+  $('#gkey-det').value = g.det_limit != null ? g.det_limit : 30;
+  if (g.has_key) $('#gkey-state').textContent += ' Контактов сегодня: ' + (g.det_used || 0) + ' из ' + (g.det_limit || 0) + '.';
   const st = (g.last && g.last.stat) || {}, names = Object.fromEntries((cats || []).map((c) => [c[0], c[1]]));
-  const parts = Object.entries(st).map(([k, v]) => (names[k] || k) + ': ✓' + (v.OPERATIONAL || 0) + ' ✗' + ((v.CLOSED_PERMANENTLY || 0) + (v.NOT_FOUND || 0)));
+  const parts = Object.entries(st).map(([k, v]) => (names[k] || k) + ': ✓' + (v.OPERATIONAL || 0) + ' ✗' + ((v.CLOSED_PERMANENTLY || 0) + (v.NOT_FOUND || 0)) +
+    (v['+Instagram'] ? ' +Instagram ' + v['+Instagram'] : '') + (v['+телефон'] ? ' +тел. ' + v['+телефон'] : '') + (v['+сайт'] ? ' (у ' + v['+сайт'] + ' нашёлся сайт)' : ''));
   $('#gkey-last').textContent = g.last && g.last.day ? ('Ночная проверка ' + g.last.day + ' (✓ работают, ✗ закрыты или нет на картах) — ' + (parts.join(' · ') || 'нечего было проверять')) : 'Ночная проверка ещё не запускалась: первая пройдёт этой ночью (2:00–6:00).';
 }
 $('#gkey-btn').addEventListener('click', () => { $('#gkey-input').value = ''; $('#gkey-msg').hidden = true; showGInfo(); $('#gkey-dlg').showModal(); });
@@ -4855,7 +4956,7 @@ async function saveGKey(body) {
   } catch (e) { $('#gkey-msg').textContent = e.message; $('#gkey-msg').hidden = false; }
 }
 $('#gkey-save').addEventListener('click', () => {
-  const body = { limit: $('#gkey-limit').value, auto: $('#gkey-auto').value };
+  const body = { limit: $('#gkey-limit').value, auto: $('#gkey-auto').value, det: $('#gkey-det').value };
   if ($('#gkey-input').value.trim()) body.key = $('#gkey-input').value.trim();
   saveGKey(body);
 });
