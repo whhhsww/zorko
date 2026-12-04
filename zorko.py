@@ -1940,7 +1940,7 @@ def google_left():
     return max(0, google_limit() - used_today(0, "google"))
 
 
-G_AUTO_DEFAULT = 100  # из дневного лимита ночью сами проверяем столько, остальное — на кнопку и черновики
+G_AUTO_DEFAULT = 150  # из дневного лимита ночью сами проверяем столько, остальное — на кнопку и черновики
 
 
 def google_auto():
@@ -1980,13 +1980,17 @@ def run_google_auto(token):
     by_cat = {}
     for r in rows:
         by_cat.setdefault(r["cat"] or "other", []).append(r)
-    order = [k for k, _t, _f in CATEGORIES if k in by_cat] + [k for k in by_cat if k not in CATEGORY_KEYS]
-    todo, i = [], 0
-    while len(todo) < n and any(by_cat.values()):  # по одному из каждой ниши по кругу
-        k = order[i % len(order)]
-        if by_cat.get(k):
-            todo.append(by_cat[k].pop(0))
-        i += 1
+    # Сначала добираем ниши, где подтверждённых Google заведений меньше всего: кафе уже проверены,
+    # а в красоте, услугах, спорте почти всё из страниц Facebook и в «самые надёжные» не попадает.
+    with db() as con:
+        have = {r[0] or "other": r[1] for r in con.execute(
+            "SELECT cat, count(*) FROM places WHERE hidden=0 AND g_status='OPERATIONAL' "
+            "AND site_state IN ('none','social') GROUP BY cat")}
+    todo = []
+    while len(todo) < n and any(by_cat.values()):
+        k = min((c for c in by_cat if by_cat[c]), key=lambda c: have.get(c, 0))
+        todo.append(by_cat[k].pop(0))
+        have[k] = have.get(k, 0) + 1
     stat = {}
     setj(token, total=len(todo), done=0, msg="Ночная проверка в Google по всем нишам")
     for done, r in enumerate(todo, 1):
@@ -3600,6 +3604,11 @@ class Handler(BaseHTTPRequestHandler):
                                                      " LIMIT ? OFFSET ?", [uid] + args + [limit, offset])]
                 c = con.execute("SELECT SUM(status='new'), SUM(status<>'new') FROM " + inner + bwhere,
                                 [uid] + base_args).fetchone()
+                wider = 0
+                if offset == 0 and q.get("fresh") in ("2", "g"):  # сколько найдётся, если ослабить «актуальность»
+                    wc, wa = list_filter(dict(q, fresh="1"), uid)[:2]
+                    wider = con.execute("SELECT COUNT(*) FROM " + inner + " WHERE " + " AND ".join(wc),
+                                        [uid] + wa).fetchone()[0]
                 cities = None
                 if offset == 0:
                     cities = [[r[0], r[1]] for r in con.execute(
@@ -3611,7 +3620,7 @@ class Handler(BaseHTTPRequestHandler):
                 r["site"] = r["website"] or r["found_site"] or ""
                 r["map"] = map_link(r)
                 slim.append({k: r[k] for k in LIST_FIELDS})
-            body = json.dumps({"rev": REV[0], "places": slim, "total": total, "cities": cities,
+            body = json.dumps({"rev": REV[0], "places": slim, "total": total, "cities": cities, "wider": wider,
                                "counts": {"new": c[0] or 0, "base": c[1] or 0}},
                               ensure_ascii=False, separators=(",", ":"))
             self.reply(200, body.encode("utf-8"))
@@ -4321,6 +4330,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     <button type="button" id="csv-btn">Сохранить в CSV</button>
     <button type="button" id="clear-btn">Очистить базу</button>
     <span class="muted" id="count" style="align-self:center"></span>
+    <button type="button" id="wider-btn" hidden title="Заведения из свежей базы Overture, которые Google ещё не проверил. Проверка идёт каждую ночь, лучшие из них станут «надёжными»">Ещё</button>
   </div>
   <div class="wrap">
     <table>
@@ -4645,6 +4655,10 @@ function render() {
   }
   updTabs();
   $('#count').textContent = 'Показано ' + list.length.toLocaleString('ru-RU') + ' из ' + total.toLocaleString('ru-RU');
+  // строгая «актуальность» прячет почти всё вне кафе: там заведения из страниц Facebook, пока Google их не проверил
+  const wb = $('#wider-btn');
+  wb.hidden = !(wider > total);
+  wb.textContent = 'Ещё ' + (wider - total).toLocaleString('ru-RU') + ' в «Подтверждённых» — показать';
   $('#more-btn').hidden = list.length >= total;
 }
 let draftPick = 'short';
@@ -4701,7 +4715,7 @@ async function openDraft(p) {
 }
 // Список приходит с сервера страницами по 200: фильтры и сортировку считает сервер,
 // поэтому даже база на сотни тысяч заведений не грузит телефон.
-let total = 0, counts = { new: 0, base: 0 }, loadSeq = 0;
+let total = 0, counts = { new: 0, base: 0 }, loadSeq = 0, wider = 0;
 async function loadPlaces(more) {
   const seq = ++loadSeq, q = new URLSearchParams(filterParams());
   q.set('offset', more ? places.length : 0);
@@ -4709,6 +4723,7 @@ async function loadPlaces(more) {
   const j = await api('/api/places?' + q);
   if (seq !== loadSeq) return;  // пока ждали, фильтр уже поменяли
   places = more ? places.concat(j.places) : j.places; rev = j.rev; total = j.total; counts = j.counts;
+  if (!more) wider = j.wider || 0;
   if (j.cities) {
     const sel = $('#f-city'), cur = sel.value;
     sel.replaceChildren(el('option', { value: '', text: 'Все города' }));
@@ -5140,6 +5155,7 @@ function updTabs() {
   for (const [id, k] of [['#tab-new', 'new'], ['#tab-base', 'base']]) { $(id).classList.toggle('main', tab === k); $(id).setAttribute('aria-pressed', String(tab === k)); }
 }
 for (const [id, k] of [['#tab-new', 'new'], ['#tab-base', 'base']]) $(id).addEventListener('click', () => { tab = k; places = []; updTabs(); reload(); saveUi(); });
+$('#wider-btn').onclick = () => { const f = $('#f-fresh'); f.value = '1'; f.dispatchEvent(new Event('change')); };
 for (const id of ['#f-site', '#f-status', '#f-chain', '#f-city', '#f-sort', '#f-contact', '#f-hidden', '#f-cat', '#f-fresh']) {
   $(id).addEventListener('change', () => { places = []; reload(); saveUi(); });
 }
