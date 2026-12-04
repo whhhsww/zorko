@@ -4455,20 +4455,28 @@ function linksFor(p) {
     for (const key in NET) if (host.toLowerCase().includes(key)) add(NET[key][0], safeLink(p.site));
   }
   if (p.instagram) add('Instagram', 'https://instagram.com/' + p.instagram);
-  // аккаунт неизвестен — сразу открываем первый найденный профиль заведения в Instagram
-  // (DuckDuckGo «!ducky» перекидывает на первый результат без страницы поиска; на телефоне откроется приложение)
-  // аккаунт неизвестен — открываем список найденных профилей (только профили, без постов и видео):
-  // прыжок на первый результат иногда приводил к чужим аккаунтам
-  else if (!seen.has('Instagram')) add('Instagram (найти)', 'https://duckduckgo.com/?q=' + encodeURIComponent('site:instagram.com ' + String(p.name || '').replace(/[^0-9A-Za-zА-Яа-яЁёІіЇїЄєҐґ']+/g, ' ').trim() + ' ' + (p.city || '')));
-  // простой запрос без кавычек и фильтров: кавычки требуют точного названия, а -inurl отрезали почти всё
+  else if (!seen.has('Instagram')) {
+    // аккаунт неизвестен: «!ducky» сразу перекидывает на первый найденный профиль, без страницы поиска.
+    // Простой запрос без кавычек и фильтров — на проверке нужный профиль был первым.
+    const q = 'site:instagram.com ' + String(p.name || '').replace(/[^0-9A-Za-zА-Яа-яЁёІіЇїЄєҐґ']+/g, ' ').trim() + ' ' + (p.city || '');
+    add('Instagram', 'https://duckduckgo.com/?q=' + encodeURIComponent('!ducky ' + q));
+    add('другие', 'https://duckduckgo.com/?q=' + encodeURIComponent(q));  // если первый профиль не тот — список
+  }
   // мессенджеры — только на мобильный: на городской номер их не бывает
   const m = p.mobile || '';
   if (m) { add('Telegram', 'https://t.me/+' + m); add('Viber', 'viber://chat?number=%2B' + m); add('WhatsApp', 'https://wa.me/' + m); }
   const d = digitsOf(p.phone);
   if (d.length >= 9 && p.phone_kind !== 'bad') add('Позвонить', 'tel:+' + (d.length === 10 && d[0] === '0' ? '38' + d : d));
   if (p.email) add('Почта', 'mailto:' + p.email);
+  // известный аккаунт на телефоне открываем сразу в приложении Instagram, а не во вкладке браузера
+  for (const l of out) {
+    const h = l.title === 'Instagram' && (l.url.match(/^https?:\/\/(?:www\.)?instagram\.com\/([A-Za-z0-9_.]{1,30})\/?$/) || [])[1];
+    if (h && IS_ANDROID) l.url = 'intent://instagram.com/_u/' + h + '/#Intent;package=com.instagram.android;scheme=https;S.browser_fallback_url=' + encodeURIComponent('https://instagram.com/' + h) + ';end';
+    else if (h && IS_IOS) l.url = 'instagram://user?username=' + h;
+  }
   return out;
 }
+const IS_ANDROID = /Android/i.test(navigator.userAgent), IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
 function linkRow(p, cls) {
   const box = el('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-top:6px' });
   for (const l of linksFor(p)) box.append(el('a', { class: (cls || 'mini') + (l.state === 'dead' ? ' dead' : l.state === 'ok' ? ' live' : ''),
