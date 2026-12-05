@@ -382,6 +382,9 @@ CATEGORY_KEYS = {c[0] for c in CATEGORIES} | {"other"}
 # До заведения реально можно достучаться: есть телефон, почта или живая соцсеть кроме Facebook
 # (страница в Facebook — чаще всего заброшенная, последний пост лет пять назад).
 # И не все проверенные соцсети мёртвые при отсутствии телефона.
+# можно написать в Telegram / Viber / WhatsApp: украинский мобильный или прямая ссылка на мессенджер
+MESSENGER_SQL = ("(coalesce(mobile,'')<>'' OR socials LIKE '%telegram%' OR socials LIKE '%t.me/%' "
+                 "OR socials LIKE '%viber%' OR socials LIKE '%whatsapp%' OR socials LIKE '%wa.me/%')")
 REACHABLE_SQL = ("((coalesce(phone,'')<>'' AND coalesce(phone_kind,'')<>'bad') OR coalesce(email,'')<>'' OR coalesce(instagram,'')<>'' "
                  "OR socials LIKE '%instagram%' OR socials LIKE '%telegram%' OR socials LIKE '%viber%' "
                  "OR socials LIKE '%whatsapp%' OR socials LIKE '%tiktok%' OR socials LIKE '%taplink%' "
@@ -403,6 +406,8 @@ def list_filter(q, uid=0):
         conds.append("coalesce(phone,'')<>''")
     elif contact == "any":
         conds.append("(coalesce(phone,'')<>'' OR coalesce(email,'')<>'' OR coalesce(socials,'')<>'' OR coalesce(instagram,'')<>'')")
+    elif contact == "msg":
+        conds.append(MESSENGER_SQL)
     elif contact == "insta":
         conds.append("(coalesce(instagram,'')<>'' OR socials LIKE '%instagram%')")
     if q.get("city"):
@@ -1976,7 +1981,7 @@ def run_google_auto(token):
         rows = con.execute(
             "SELECT id, name, address, city, lat, lon, cat FROM places WHERE hidden=0 AND chain=0 "
             "AND site_state IN ('none','social') AND " + REACHABLE_SQL +
-            " AND (g_at IS NULL OR g_at<?) ORDER BY score DESC", (since,)).fetchall()
+            " AND (g_at IS NULL OR g_at<?) ORDER BY " + MESSENGER_SQL + " DESC, score DESC", (since,)).fetchall()
     by_cat = {}
     for r in rows:
         by_cat.setdefault(r["cat"] or "other", []).append(r)
@@ -4322,7 +4327,7 @@ footer .row2{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
     <label class="grow">Поиск по названию и адресу<input id="f-text" type="search"></label>
     <label title="Многие заведения в старой карте уже закрылись. «Подтверждённые» — те, что есть и в свежей базе Overture">Актуальность<select id="f-fresh"><option value="g">Работают по Google</option><option value="2">Самые надёжные</option><option value="1">Подтверждённые</option><option value="">Все, вкл. старые</option></select></label>
     <label>Ниша<select id="f-cat"><option value="">Как в поиске</option><option value="all">Все ниши</option></select></label>
-    <label>Контакты<select id="f-contact"><option value="">Любые</option><option value="any">Есть хоть какой-то</option><option value="phone">Есть телефон</option><option value="insta">Есть Instagram</option></select></label>
+    <label>Контакты<select id="f-contact"><option value="msg">Есть Telegram / Viber / WhatsApp</option><option value="">Любые</option><option value="any">Есть хоть какой-то</option><option value="phone">Есть телефон</option><option value="insta">Есть Instagram</option></select></label>
     <label class="check"><input id="f-chain" type="checkbox" checked> Скрыть сети</label>
     <label class="check"><input id="f-hidden" type="checkbox"> Показать скрытые</label>
   </div>
@@ -4491,7 +4496,7 @@ function uiState() {
   return {
     cats: [...document.querySelectorAll('[data-cat]')].filter((c) => c.checked).map((c) => c.dataset.cat),
     city: $('#city').value, site: $('#f-site').value, sort: $('#f-sort').value,
-    contact: $('#f-contact').value, chain: $('#f-chain').checked, tab, niche: $('#f-cat').value, fresh2: $('#f-fresh').value
+    contact: $('#f-contact').value, msgDefault: true, chain: $('#f-chain').checked, tab, niche: $('#f-cat').value, fresh2: $('#f-fresh').value
   };
 }
 function saveUi() { api('/api/settings', { ui: JSON.stringify(uiState()) }).catch(() => {}); }
@@ -5002,7 +5007,8 @@ async function refresh() {
     if (saved) {
       $('#city').value = saved.city || '';
       $('#f-site').value = saved.site || 'lead'; $('#f-sort').value = saved.sort || 'score';
-      $('#f-contact').value = saved.contact || ''; $('#f-chain').checked = saved.chain !== false;
+      // один раз переводим всех на «есть мессенджер»: работаем через Telegram/Viber/WhatsApp, одна Instagram не нужна
+      $('#f-contact').value = saved.msgDefault ? (saved.contact || '') : 'msg'; $('#f-chain').checked = saved.chain !== false;
       tab = saved.tab === 'base' ? 'base' : 'new';
       if (saved.niche) $('#f-cat').value = saved.niche;
       if (saved.fresh2 !== undefined) $('#f-fresh').value = saved.fresh2;
